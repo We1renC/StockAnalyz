@@ -1,0 +1,60 @@
+confluence:
+  threshold: 8
+  weights:
+    htf_bias_aligned: 2
+    premium_discount_side: 2
+    unmitigated_ob: 2
+    unfilled_fvg: 1
+    liquidity_swept: 2
+    ltf_choch: 2
+    ote_zone: 1
+    killzone: 1
+    volume_displacement: 1
+    strong_dol_target: 1
+    poi_displacement_missing: -2
+    displacement_extreme: 2
+    killzone_premium: 1
+    pd_extreme: 1
+    perp_led_warning: -2
+    cvd_aggressive_flow: 1
+    altseason_tailwind: 2
+    bpr_overlap: 0
+    ifvg_overlap: 2
+    nearest_poi_within: 1
+crypto_confluence:
+  liquidation_cluster_sweep: 2
+  oi_drop_at_sweep: 2
+  cvd_divergence: 2
+  funding_extreme_contrarian: 1
+  coinbase_premium_aligned: 1
+  altcoin_btc_aligned: 2
+  cme_gap_hit: 1
+  perp_led_warning: -2
+  cvd_aggressive_flow: 1
+  altseason_tailwind: 2
+  altcoin_btc_htf_aligned: 2
+  altcoin_btc_htf_blocked: -3
+risk:
+  min_rr: 1.5
+  risk_pct: 0.01
+  max_single_loss_pct: 0.05
+  max_notional_cap_pct: 0.1
+  daily_loss_limit: 50000
+  max_drawdown_limit: 50000
+  defensive_mode_pnl_trigger: 80000
+backtest:
+  min_win_rate: 0.55
+  min_profit_factor: 1.5
+  min_avg_R: 1.0
+  max_drawdown: 0.2
+  min_sample_size: 30
+  walk_forward_folds: 4
+  train_fraction: 0.6
+  kelly_fractional: 0.25
+  kelly_cap: 0.05
+adaptive:
+  k_range_percent: 0.6
+  m_stop_atr: 1.5
+  atr_window: 14
+  sweep_cooldown_days: 7
+  cooldown_minutes: 5

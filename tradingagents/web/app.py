@@ -9,12 +9,13 @@ import ssl
 import time
 import warnings
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import certifi
@@ -30,25 +31,81 @@ from pydantic import BaseModel
 from llm_providers import (
     load_settings, save_settings, mask_key,
     run_workflow, AVAILABLE_MODELS, detect_cli_availability,
-    call_llm, call_cli,
+    call_llm, call_cli, workflow_role_sequence, build_workflow_prompt,
 )
 from technical_matrix import build_technical_matrix
+from smc_quant import (
+    SMCConfig,
+    build_smc_analysis,
+    LedgerPaths,
+    load_runtime_cluster_weight_table,
+)
+from smc_backtest import SMCBacktestConfig, run_smc_event_backtest
+from smc_store import persist_backtest_run, summarize_backtest_report
+from learning.adaptive_store import ensure_adaptive_calibration_schema
+from paper_acceptance import build_acceptance_report, render_acceptance_markdown
+from paper_acceptance_store import (
+    build_acceptance_workspace,
+    build_and_persist_smc_acceptance_report,
+    build_smc_acceptance_context,
+    delete_acceptance_check,
+    ensure_paper_acceptance_schema,
+    load_alert_deliveries,
+    load_acceptance_context_overrides,
+    load_acceptance_change_log,
+    load_acceptance_events,
+    load_governance_events,
+    load_acceptance_reports,
+    load_acceptance_review,
+    load_capital_stages,
+    load_deviation_snapshots,
+    load_order_audit_rows,
+    load_promotion_decisions,
+    load_reconciliation_runs,
+    load_runtime_metrics,
+    load_scenario_runs,
+    load_shadow_parity_traces,
+    load_stability_sessions,
+    load_threshold_profiles,
+    load_venue_profiles,
+    load_virtual_account_snapshots,
+    record_alert_delivery,
+    record_acceptance_change,
+    record_acceptance_event,
+    record_capital_stage,
+    record_deviation_snapshot,
+    record_governance_event,
+    record_promotion_decision,
+    record_threshold_profile,
+    record_venue_profile,
+    record_shadow_parity_trace,
+    record_stability_session,
+    record_order_audit,
+    record_reconciliation_run,
+    record_runtime_metric,
+    record_virtual_account_snapshot,
+    refresh_acceptance_reports_for_symbols,
+    run_acceptance_scenario,
+    summarize_governance_events,
+    summarize_promotion_decisions,
+    summarize_shadow_parity_traces,
+    summarize_threshold_profiles,
+    summarize_venue_profiles,
+    upsert_acceptance_review,
+    upsert_acceptance_check,
+    upsert_acceptance_context_overrides,
+)
+from smc_report import (
+    build_smc_report_html,
+    build_smc_scan_report_html,
+    build_smc_learning_health_report_html,
+    build_smc_daily_report_html,
+)
 
 warnings.filterwarnings("ignore")
 
-def sanitize_float_values(obj):
-    """Recursively replace float('nan'), float('inf'), and -float('inf') with None in dictionaries and lists."""
-    if isinstance(obj, dict):
-        return {k: sanitize_float_values(v) for k, v in obj.items()}
-    elif isinstance(obj, list):
-        return [sanitize_float_values(v) for v in obj]
-    elif isinstance(obj, float):
-        if math.isnan(obj) or math.isinf(obj):
-            return None
-    elif isinstance(obj, (np.floating, np.integer)):
-        if np.isnan(obj):
-            return None
-    return obj
+# sanitize_float_values moved to deps.py (F1-cont); re-export for callers.
+from deps import sanitize_float_values  # noqa: E402
 
 BASE = Path(__file__).parent
 DB = BASE / "portfolio.db"
@@ -68,10 +125,19 @@ SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
 SSL_CONTEXT.verify_flags &= ~ssl.VERIFY_X509_STRICT
 
 # ─────────────── Database ───────────────
-def get_db():
-    conn = sqlite3.connect(DB)
-    conn.row_factory = sqlite3.Row
-    return conn
+# Audit fix E3/F1-cont: get_db + portfolio path live in deps.py (shared
+# with routers/). Re-exported here so app.py's ~130 get_db() call-sites
+# and existing `_portfolio_db_path` references keep working unchanged.
+# WAL + busy_timeout applied in deps._apply_db_pragmas.
+from deps import (  # noqa: E402
+    get_db,
+    _apply_db_pragmas,
+    portfolio_db_path as _original_portfolio_db_path,
+    make_crypto_api_client,
+)
+
+def _portfolio_db_path() -> str:
+    return str(DB)
 
 def init_db():
     conn = get_db()
@@ -233,48 +299,108 @@ def init_db():
     );
     CREATE INDEX IF NOT EXISTS idx_trades_symbol ON trades(symbol);
     CREATE INDEX IF NOT EXISTS idx_trades_date   ON trades(trade_date DESC);
+    CREATE TABLE IF NOT EXISTS smc_backtest_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        market TEXT,
+        timeframe TEXT,
+        period TEXT NOT NULL,
+        source TEXT DEFAULT '',
+        generated_at TEXT,
+        bars INTEGER,
+        total_trades INTEGER,
+        win_rate REAL,
+        profit_factor REAL,
+        expectancy_r REAL,
+        max_drawdown REAL,
+        ending_equity REAL,
+        payload TEXT,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_smc_runs_symbol_created
+        ON smc_backtest_runs(symbol, created_at DESC);
+    CREATE TABLE IF NOT EXISTS smc_backtest_trades (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id INTEGER NOT NULL,
+        symbol TEXT NOT NULL,
+        market TEXT,
+        timeframe TEXT,
+        trade_id TEXT,
+        direction TEXT,
+        model TEXT,
+        entry_time TEXT,
+        exit_time TEXT,
+        entry_price REAL,
+        exit_price REAL,
+        stop_price REAL,
+        tp1_price REAL,
+        qty REAL,
+        pnl REAL,
+        r_multiple REAL,
+        score REAL,
+        threshold REAL,
+        feature_vector TEXT,
+        dol_target TEXT,
+        exit_reason TEXT,
+        holding_bars INTEGER,
+        win INTEGER DEFAULT 0,
+        mae REAL,
+        mfe REAL,
+        FOREIGN KEY(run_id) REFERENCES smc_backtest_runs(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_smc_trades_symbol_entry
+        ON smc_backtest_trades(symbol, entry_time DESC);
+    CREATE TABLE IF NOT EXISTS smc_trade_journal (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        journal_key TEXT NOT NULL UNIQUE,
+        symbol TEXT NOT NULL,
+        name TEXT DEFAULT '',
+        market TEXT,
+        environment TEXT NOT NULL DEFAULT 'paper',
+        status TEXT NOT NULL DEFAULT 'planned',
+        direction TEXT NOT NULL,
+        timeframe TEXT,
+        model TEXT,
+        entry_time TEXT,
+        exit_time TEXT,
+        entry_price REAL,
+        exit_price REAL,
+        stop_price REAL,
+        tp1_price REAL,
+        qty REAL,
+        pnl REAL,
+        r_multiple REAL,
+        confluence_score REAL,
+        emotion TEXT DEFAULT '',
+        rationale TEXT DEFAULT '',
+        notes TEXT DEFAULT '',
+        screenshots TEXT DEFAULT '[]',
+        tags TEXT DEFAULT '[]',
+        feature_vector TEXT DEFAULT '{}',
+        dol_target TEXT DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_smc_journal_symbol_entry
+        ON smc_trade_journal(symbol, entry_time DESC, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_smc_journal_status_env
+        ON smc_trade_journal(status, environment, created_at DESC);
     """)
     conn.commit()
+    ensure_paper_acceptance_schema(conn)
+    ensure_adaptive_calibration_schema(conn)
 
-    # Migration: positions target columns
-    c = conn.cursor()
-    for col in ("target_entry", "target_profit", "target_stop"):
-        try:
-            c.execute(f"ALTER TABLE positions ADD COLUMN {col} REAL")
-            conn.commit()
-        except Exception:
-            pass
+    # Centralized versioned schema migration (G14)
+    from migrations import run_migrations
+    run_migrations(conn)
 
-    # Migration: market_state extended indicators
-    for col in ("sox", "sox_ma60", "ndx", "ndx_ma20", "tnx", "dxy", "hsntech",
-                "twii_ma20", "twii_ma120", "spx_ma20", "spx_ma120"):
-        try:
-            c.execute(f"ALTER TABLE market_state ADD COLUMN {col} REAL")
-            conn.commit()
-        except Exception:
-            pass
-
-    # Migration: price_cache structured meta fields
-    for col_def in ("nav REAL", "pb REAL", "quote_type TEXT"):
-        try:
-            c.execute(f"ALTER TABLE price_cache ADD COLUMN {col_def}")
-            conn.commit()
-        except Exception:
-            pass
-
-    # Migration: trades table (for pre-existing DBs)
-    for col_def in (
-        "name TEXT DEFAULT ''",
-        "fee REAL DEFAULT 0",
-        "tax REAL DEFAULT 0",
-        "settle_date TEXT",
-        "notes TEXT DEFAULT ''",
-    ):
-        try:
-            c.execute(f"ALTER TABLE trades ADD COLUMN {col_def}")
-            conn.commit()
-        except Exception:
-            pass
+    # Crypto DB init and seed
+    try:
+        from crypto_api.models import init_crypto_db, seed_crypto_data
+        init_crypto_db(conn)
+        seed_crypto_data(conn)
+    except Exception as e:
+        print(f"Error initializing crypto db: {e}")
 
     conn.close()
 
@@ -1810,6 +1936,128 @@ def insert_alerts(c, symbol: str, name: str, ind: dict, market: dict, position=N
         created += 1
     return created
 
+# ─────────────── FastAPI lifespan ───────────────
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    # P0-3 audit fix: load learned weights from config/strategy.yaml at
+    # startup so the in-memory CONFLUENCE_WEIGHTS_DEFAULT reflects the
+    # latest calibration. Without this, every server restart silently
+    # discards what train_from_ledger persisted last cycle.
+    try:
+        from smc_quant import apply_strategy_yaml_overrides
+        applied = apply_strategy_yaml_overrides()
+        print(f"[startup] applied strategy.yaml overrides: "
+              f"{len(applied.get('confluence_weights', {}))} weights, "
+              f"threshold={applied.get('confluence_threshold')}")
+    except Exception as exc:
+        print(f"[startup] apply_strategy_yaml_overrides failed: {exc}")
+
+    task = asyncio.create_task(monitor_loop())
+    # Start crypto matching engine background task
+    try:
+        from crypto_api.executor import start_matching_engine_loop
+        crypto_task = asyncio.create_task(start_matching_engine_loop())
+    except Exception as e:
+        print(f"Failed to start matching engine: {e}")
+        crypto_task = None
+
+    # Audit fix E1: server-side auto-learn loop so learning continues
+    # headless (no longer requires an open browser tab). Opt-in via
+    # SMC_AUTOLEARN_ENABLED=1.
+    autolearn_task = None
+    try:
+        from learning.autolearn_scheduler import autolearn_loop, is_enabled
+        if is_enabled():
+            autolearn_task = asyncio.create_task(
+                autolearn_loop(lambda payload: api_smc_crypto_auto_learn_tick(payload))
+            )
+    except Exception as e:
+        print(f"[startup] autolearn scheduler not started: {e}")
+
+    # Round Q: surface the deployment self-check at boot so config
+    # warnings (no API token, learning off, big WAL, rejected weights)
+    # are visible immediately instead of needing a manual probe.
+    try:
+        from learning.selfcheck import run_selfcheck
+        from learning.obs_log import get_logger, log_event
+        _sclog = get_logger("startup")
+        sc = run_selfcheck()
+        log_event(_sclog, "selfcheck", overall=sc["overall"], **sc["summary"])
+        for c in sc["checks"]:
+            if c["status"] != "pass":
+                log_event(_sclog, "selfcheck_issue",
+                          status=c["status"], check=c["name"])
+        # Phase-1 alerting: a FAIL at boot (corrupt ledger, broken yaml)
+        # must reach the operator, not just the log.
+        if sc["overall"] == "fail":
+            from learning.alerting import send_alert
+            fails = [c["name"] for c in sc["checks"] if c["status"] == "fail"]
+            send_alert("開機自檢 FAIL", f"失敗項: {', '.join(fails)}",
+                        severity="critical")
+    except Exception as e:
+        print(f"[startup] selfcheck failed: {e}")
+
+    yield
+    task.cancel()
+    if crypto_task:
+        crypto_task.cancel()
+    if autolearn_task:
+        autolearn_task.cancel()
+
+app = FastAPI(title="TradingAgents Dashboard", lifespan=lifespan)
+
+# Audit fix A2: opt-in API token gate. Off by default (preserves dev
+# ergonomics); flip on by exporting DASHBOARD_API_TOKEN=<secret>.
+try:
+    from learning.api_auth import api_token_middleware
+    app.middleware("http")(api_token_middleware)
+except Exception as _e:
+    print(f"[startup] api_token_middleware not installed: {_e}")
+
+# Audit fix F1: SMC-crypto learning endpoints extracted to routers/ to
+# start decomposing the 12k-line app.py monolith (S5).
+try:
+    from routers import smc_learning as _smc_learning_router
+    app.include_router(_smc_learning_router.router)
+except Exception as _e:
+    print(f"[startup] smc_learning router not mounted: {_e}")
+
+# Audit fix F1/Round L: paper-acceptance endpoints (46) extracted to routers/.
+try:
+    from routers import paper_acceptance as _paper_acceptance_router
+    app.include_router(_paper_acceptance_router.router)
+    # Re-export handler functions into app's namespace so callers that
+    # invoke them directly (app.api_xxx(...)) keep working after the move.
+    for _name in dir(_paper_acceptance_router):
+        if _name.startswith("api_"):
+            globals()[_name] = getattr(_paper_acceptance_router, _name)
+except Exception as _e:
+    print(f"[startup] paper_acceptance router not mounted: {_e}")
+
+try:
+    from crypto_api.router import router as crypto_router, binance_router
+    from crypto_api.ws import ws_manager
+    from fastapi import WebSocket, WebSocketDisconnect
+    
+    app.include_router(crypto_router)
+    app.include_router(binance_router)
+    
+    @app.websocket("/ws/v1")
+    async def crypto_ws_endpoint(websocket: WebSocket):
+        conn = await ws_manager.connect(websocket)
+        try:
+            while True:
+                data = await websocket.receive_text()
+                await ws_manager.handle_message(conn, data)
+        except WebSocketDisconnect:
+            ws_manager.discard(conn) if hasattr(ws_manager, 'discard') else ws_manager.disconnect(conn)
+        except Exception as e:
+            print(f"Crypto WS endpoint error: {e}")
+            ws_manager.discard(conn) if hasattr(ws_manager, 'discard') else ws_manager.disconnect(conn)
+except Exception as e:
+    print(f"Error registering crypto routing or WebSocket: {e}")
+
 # ─────────────── Background Monitor ───────────────
 # Serialize monitor_loop and api_refresh: if both fire concurrently they
 # spawn 40+ yfinance threads against the same process, which makes Yahoo
@@ -1841,21 +2089,29 @@ async def monitor_loop():
         gc.collect()
         await asyncio.sleep(300)  # 5 minutes
 
-# ─────────────── FastAPI lifecycle ───────────────
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    init_db()
-    task = asyncio.create_task(monitor_loop())
-    yield
-    task.cancel()
 
-app = FastAPI(title="TradingAgents Dashboard", lifespan=lifespan)
 
 # ─────────────── Routes ───────────────
 @app.get("/", response_class=HTMLResponse)
 def home():
     html_path = BASE / "templates" / "index.html"
-    return HTMLResponse(html_path.read_text(encoding="utf-8"))
+    html = html_path.read_text(encoding="utf-8")
+    # Phase-1 token rollout: inject the API token so the template's fetch
+    # wrapper (right after <head>) decorates every /api/ + /v1/ call with
+    # X-API-Token. Injected BEFORE the wrapper script so it's defined when
+    # the wrapper reads it. No token configured → page served unchanged.
+    try:
+        from learning.api_auth import _token
+        tok = _token()
+        if tok:
+            html = html.replace(
+                "<head>",
+                f'<head>\n<script>window.__SMC_API_TOKEN__={json.dumps(tok)};</script>',
+                1,
+            )
+    except Exception:
+        pass
+    return HTMLResponse(html)
 
 @app.get("/api/market")
 def api_market():
@@ -2671,6 +2927,23 @@ def _run_refresh_cycle_sync(*, use_benchmark: bool, indicator_workers: int) -> d
         _record_portfolio_snapshot(conn)
     except Exception as e:
         print(f"  [WARN] snapshot failed: {e}")
+    try:
+        acceptance_refresh = refresh_acceptance_reports_for_symbols(
+            conn,
+            list(symbol_map.keys()),
+            min_interval_minutes=30,
+        )
+    except Exception as e:
+        print(f"  [WARN] acceptance refresh failed: {e}")
+        acceptance_refresh = {
+            "symbols": sorted(symbol_map.keys()),
+            "refreshed_symbols": [],
+            "skipped_recent_symbols": [],
+            "skipped_empty_symbols": sorted(symbol_map.keys()),
+            "refreshed_count": 0,
+            "skipped_recent_count": 0,
+            "skipped_empty_count": len(symbol_map),
+        }
     vault = _get_vault()
     if alerts_created and vault:
         _obsidian_post_write_sync(vault, kinds=("alerts",))
@@ -2682,6 +2955,7 @@ def _run_refresh_cycle_sync(*, use_benchmark: bool, indicator_workers: int) -> d
         "symbol_map": symbol_map,
         "indicators": indicators,
         "alerts_created": alerts_created,
+        "acceptance_refresh": acceptance_refresh,
     }
 
 
@@ -3096,6 +3370,7 @@ def _run_api_refresh_sync(t0: float) -> dict:
     return {
         "refreshed": len(cycle["indicators"]),
         "alerts_created": cycle["alerts_created"],
+        "acceptance_reports_refreshed": cycle["acceptance_refresh"]["refreshed_count"],
         "market": cycle["market"],
         "elapsed_seconds": elapsed,
     }
@@ -3255,6 +3530,1917 @@ def api_technical_matrix(symbol: str, period: str = "1y", include_history_marker
         raise HTTPException(404, str(e))
     except Exception as e:
         raise HTTPException(500, str(e))
+
+
+@app.get("/api/smc-analysis/{symbol}")
+def api_smc_analysis(
+    symbol: str,
+    period: str = "6mo",
+    swing_length: int = 5,
+    internal_swing_length: int = 3,
+    close_break: bool = True,
+):
+    """Quantified Smart Money Concept analysis for one symbol.
+
+    This exposes deterministic SMC concepts and markers so UI, reports, and
+    future backtests can share the same output contract.
+    """
+    try:
+        cfg = _chart_period_config(period)
+        calc_period = cfg["period"]
+        interval = cfg.get("interval", "1d")
+        if interval == "1d":
+            h, source = fetch_history(symbol, period=calc_period)
+        else:
+            h = fetch_intraday_history(symbol, period=calc_period, interval=interval)
+            source = "yfinance_intraday"
+        if h is None or len(h) == 0:
+            raise HTTPException(404, "No price history")
+        smc_cfg = SMCConfig(
+            swing_length=max(2, min(int(swing_length), 50)),
+            internal_swing_length=max(2, min(int(internal_swing_length), 20)),
+            close_break=bool(close_break),
+        )
+        cluster_weight_table = load_runtime_cluster_weight_table(LedgerPaths.training_ledger())
+        payload = build_smc_analysis(
+            h,
+            symbol=symbol,
+            timeframe=period,
+            config=smc_cfg,
+            cluster_weight_table=cluster_weight_table,
+            cluster_key_hint=("runtime", symbol, period, None),
+        )
+        payload["source"] = source
+        payload["period"] = period
+        return sanitize_float_values(payload)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(500, str(e))
+
+
+@app.post("/api/smc-scan")
+def api_smc_scan(
+    scope: str = "all",
+    period: str = "6mo",
+    swing_length: int = 5,
+    internal_swing_length: int = 3,
+    close_break: bool = True,
+    account_equity: float = 100_000,
+    risk_pct: float = 0.01,
+):
+    """Batch scanner to scan all watchlist and portfolio symbols and rank SMC signals."""
+    try:
+        conn = get_db()
+        if scope == "positions":
+            rows = conn.execute("SELECT symbol, name FROM positions").fetchall()
+        elif scope == "watchlist":
+            rows = conn.execute("SELECT symbol, name FROM watchlist").fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT symbol, name FROM positions
+                   UNION
+                   SELECT symbol, name FROM watchlist"""
+            ).fetchall()
+        symbol_meta = {}
+        for row in rows:
+            symbol = (row["symbol"] or "").strip().upper()
+            if not symbol:
+                continue
+            symbol_meta.setdefault(symbol, row["name"] or symbol)
+        symbols = sorted(symbol_meta.keys())
+        
+        results = []
+        cfg = _chart_period_config(period)
+        calc_period = cfg["period"]
+        interval = cfg.get("interval", "1d")
+        
+        smc_cfg = SMCConfig(
+            swing_length=max(2, min(int(swing_length), 50)),
+            internal_swing_length=max(2, min(int(internal_swing_length), 20)),
+            close_break=bool(close_break),
+        )
+        cluster_weight_table = load_runtime_cluster_weight_table(LedgerPaths.training_ledger())
+
+        for symbol in symbols:
+            try:
+                if interval == "1d":
+                    h, source = fetch_history(symbol, period=calc_period)
+                else:
+                    h = fetch_intraday_history(symbol, period=calc_period, interval=interval)
+                    source = "yfinance_intraday"
+                
+                if h is None or len(h) == 0:
+                    continue
+                analysis = build_smc_analysis(
+                    h,
+                    symbol=symbol,
+                    timeframe=period,
+                    config=smc_cfg,
+                    account_equity=account_equity,
+                    risk_pct=risk_pct,
+                    cluster_weight_table=cluster_weight_table,
+                    cluster_key_hint=("runtime", symbol, period, None),
+                )
+                
+                for sig in analysis.get("signals", []):
+                    results.append({
+                        "symbol": symbol,
+                        "name": symbol_meta.get(symbol, symbol),
+                        "market": analysis.get("market"),
+                        "source": source,
+                        "period": period,
+                        "model": sig["model"],
+                        "direction": sig["direction"],
+                        "score": sig["score"],
+                        "qualified": sig["qualified"],
+                        "entry": sig["entry"],
+                        "stop": sig["stop"],
+                        "tp1": sig["tp1"],
+                        "tp2": sig["tp2"],
+                        "rr": sig["rr"],
+                        "dol_target": sig["dol_target"],
+                        "dol_distance": sig.get("dol_distance"),
+                        "dol_distance_pct": sig.get("dol_distance_pct"),
+                        "dol_direction": sig.get("dol_direction"),
+                        "status": sig.get("status", "watch"),
+                        "generated_at": sig.get("generated_at"),
+                    })
+            except Exception:
+                pass
+                
+        # Sort: qualified first, then highest score, then highest rr
+        results.sort(key=lambda x: (
+            1 if x["status"] == "qualified" else 0,
+            x["score"] or 0,
+            x["rr"] or 0
+        ), reverse=True)
+
+        qualified_count = sum(1 for x in results if x.get("status") == "qualified")
+        model_breakdown = {}
+        market_breakdown = {}
+        score_values = []
+        rr_values = []
+        for item in results:
+            model = item.get("model") or "unknown"
+            market = item.get("market") or "unknown"
+            model_breakdown[model] = model_breakdown.get(model, 0) + 1
+            market_breakdown[market] = market_breakdown.get(market, 0) + 1
+            if item.get("score") is not None:
+                score_values.append(float(item["score"]))
+            if item.get("rr") is not None:
+                rr_values.append(float(item["rr"]))
+
+        universe = [{"symbol": symbol, "name": symbol_meta.get(symbol, symbol)} for symbol in symbols]
+        summary = {
+            "symbol_count": len(symbols),
+            "signal_count": len(results),
+            "qualified_count": qualified_count,
+            "avg_score": round(sum(score_values) / len(score_values), 2) if score_values else None,
+            "avg_rr": round(sum(rr_values) / len(rr_values), 2) if rr_values else None,
+            "model_breakdown": model_breakdown,
+            "market_breakdown": market_breakdown,
+        }
+        return sanitize_float_values({"scope": scope, "period": period, "universe": universe, "results": results, "summary": summary})
+    except Exception as e:
+        raise HTTPException(500, str(e))
+
+
+@app.get("/api/smc-backtest/{symbol}")
+def api_smc_backtest(
+    symbol: str,
+    period: str = "1y",
+    swing_length: int = 5,
+    internal_swing_length: int = 3,
+    min_bars: int = 60,
+    max_hold_bars: int = 20,
+    entry_threshold: int = 8,
+    account_equity: float = 100_000,
+    risk_pct: float = 0.01,
+    require_qualified: bool = True,
+):
+    """Lookahead-proof SMC event backtest for one symbol."""
+    try:
+        cfg = _chart_period_config(period)
+        calc_period = cfg["period"]
+        interval = cfg.get("interval", "1d")
+        if interval == "1d":
+            h, source = fetch_history(symbol, period=calc_period)
+        else:
+            h = fetch_intraday_history(symbol, period=calc_period, interval=interval)
+            source = "yfinance_intraday"
+        if h is None or len(h) == 0:
+            raise HTTPException(404, "No price history")
+        smc_cfg = SMCConfig(
+            swing_length=max(2, min(int(swing_length), 50)),
+            internal_swing_length=max(2, min(int(internal_swing_length), 20)),
+            entry_threshold=max(1, min(int(entry_threshold), 20)),
+        )
+        bt_cfg = SMCBacktestConfig(
+            min_bars=max(20, min(int(min_bars), 300)),
+            max_hold_bars=max(1, min(int(max_hold_bars), 120)),
+            account_equity=max(float(account_equity), 0),
+            risk_pct=max(0, min(float(risk_pct), 0.05)),
+            require_qualified=bool(require_qualified),
+        )
+        payload = run_smc_event_backtest(h, symbol=symbol, timeframe=period, smc_config=smc_cfg, backtest_config=bt_cfg)
+        payload["source"] = source
+        payload["period"] = period
+        return sanitize_float_values(payload)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(500, str(e))
+
+
+@app.post("/api/smc-backtest/{symbol}/store")
+def api_smc_backtest_store(
+    symbol: str,
+    period: str = "1y",
+    swing_length: int = 5,
+    internal_swing_length: int = 3,
+    min_bars: int = 60,
+    max_hold_bars: int = 20,
+    entry_threshold: int = 8,
+    account_equity: float = 100_000,
+    risk_pct: float = 0.01,
+    require_qualified: bool = True,
+):
+    payload = api_smc_backtest(
+        symbol=symbol,
+        period=period,
+        swing_length=swing_length,
+        internal_swing_length=internal_swing_length,
+        min_bars=min_bars,
+        max_hold_bars=max_hold_bars,
+        entry_threshold=entry_threshold,
+        account_equity=account_equity,
+        risk_pct=risk_pct,
+        require_qualified=require_qualified,
+    )
+    conn = get_db()
+    try:
+        run_id = persist_backtest_run(conn, payload, period=period, source=payload.get("source", ""))
+    finally:
+        conn.close()
+    return {"ok": True, "run_id": run_id, "summary": payload.get("metrics") or {}, "symbol": payload.get("symbol")}
+
+
+@app.post("/api/smc-backtest/batch")
+def api_smc_backtest_batch(
+    scope: str = "watchlist",
+    period: str = "6mo",
+    limit: int = 20,
+    entry_threshold: int = 8,
+    account_equity: float = 100_000,
+    risk_pct: float = 0.01,
+    store_runs: bool = True,
+    require_qualified: bool = True,
+):
+    limit = max(1, min(int(limit), 100))
+    conn = get_db()
+    try:
+        if scope == "positions":
+            rows = conn.execute("SELECT symbol, name, category FROM positions ORDER BY id DESC").fetchall()
+        elif scope == "all":
+            rows = conn.execute(
+                """SELECT symbol, name, category FROM positions
+                   UNION
+                   SELECT symbol, name, category FROM watchlist"""
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT symbol, name, category FROM watchlist ORDER BY id DESC").fetchall()
+        candidates = []
+        seen = set()
+        for row in rows:
+            symbol = (row["symbol"] or "").strip().upper()
+            if not symbol or symbol in seen or _is_test_symbol(symbol, row["name"], row["category"]):
+                continue
+            seen.add(symbol)
+            candidates.append({"symbol": symbol, "name": row["name"] or symbol})
+            if len(candidates) >= limit:
+                break
+
+        cfg = _chart_period_config(period)
+        calc_period = cfg["period"]
+        interval = cfg.get("interval", "1d")
+        smc_cfg = SMCConfig(entry_threshold=max(1, min(int(entry_threshold), 20)))
+        bt_cfg = SMCBacktestConfig(
+            min_bars=60,
+            max_hold_bars=20,
+            account_equity=max(float(account_equity), 0),
+            risk_pct=max(0, min(float(risk_pct), 0.05)),
+            require_qualified=bool(require_qualified),
+        )
+        items = []
+        stored = 0
+        for item in candidates:
+            symbol = item["symbol"]
+            if interval == "1d":
+                h, source = fetch_history(symbol, period=calc_period)
+            else:
+                h = fetch_intraday_history(symbol, period=calc_period, interval=interval)
+                source = "yfinance_intraday"
+            if h is None or len(h) == 0:
+                items.append({"symbol": symbol, "name": item["name"], "error": "No price history"})
+                continue
+            result = run_smc_event_backtest(
+                h,
+                symbol=symbol,
+                timeframe=period,
+                smc_config=smc_cfg,
+                backtest_config=bt_cfg,
+            )
+            result["source"] = source
+            metrics = result.get("metrics") or {}
+            run_id = None
+            if store_runs:
+                run_id = persist_backtest_run(conn, result, period=period, source=source)
+                stored += 1
+            items.append(
+                {
+                    "symbol": symbol,
+                    "name": item["name"],
+                    "run_id": run_id,
+                    "source": source,
+                    "market": result.get("market"),
+                    "total_trades": metrics.get("total_trades"),
+                    "win_rate": metrics.get("win_rate"),
+                    "profit_factor": metrics.get("profit_factor"),
+                    "expectancy_r": metrics.get("expectancy_r"),
+                    "max_drawdown": metrics.get("max_drawdown"),
+                    "ending_equity": metrics.get("ending_equity"),
+                }
+            )
+        ranked = sorted(
+            [x for x in items if not x.get("error")],
+            key=lambda x: (
+                x.get("expectancy_r") if x.get("expectancy_r") is not None else -999,
+                x.get("profit_factor") if x.get("profit_factor") is not None else -999,
+            ),
+            reverse=True,
+        )
+        return sanitize_float_values(
+            {
+                "scope": scope,
+                "period": period,
+                "requested": len(candidates),
+                "stored_runs": stored,
+                "items": items,
+                "ranking": ranked,
+            }
+        )
+    finally:
+        conn.close()
+
+
+@app.get("/api/smc-backtest/report")
+def api_smc_backtest_report(symbol: Optional[str] = None, limit_runs: int = 200):
+    conn = get_db()
+    try:
+        report = summarize_backtest_report(conn, symbol=symbol, limit_runs=max(1, min(int(limit_runs), 1000)))
+        return sanitize_float_values(report)
+    finally:
+        conn.close()
+
+
+@app.get("/api/smc-backtest/report/html", response_class=HTMLResponse)
+def api_smc_backtest_report_html(symbol: Optional[str] = None, limit_runs: int = 200):
+    conn = get_db()
+    try:
+        report = summarize_backtest_report(conn, symbol=symbol, limit_runs=max(1, min(int(limit_runs), 1000)))
+    finally:
+        conn.close()
+    title = f"SMC Backtest Report - {symbol.upper()}" if symbol else "SMC Backtest Report"
+    return HTMLResponse(build_smc_report_html(report, title=title))
+
+
+@app.get("/api/smc-scan/report/html", response_class=HTMLResponse)
+def api_smc_scan_report_html(
+    scope: str = "all",
+    period: str = "6mo",
+    swing_length: int = 5,
+    internal_swing_length: int = 3,
+    close_break: bool = True,
+    account_equity: float = 100_000,
+    risk_pct: float = 0.01,
+):
+    scan = api_smc_scan(
+        scope=scope,
+        period=period,
+        swing_length=swing_length,
+        internal_swing_length=internal_swing_length,
+        close_break=close_break,
+        account_equity=account_equity,
+        risk_pct=risk_pct,
+    )
+    title = f"SMC Scan Report - {scope}"
+    return HTMLResponse(build_smc_scan_report_html(scan, title=title))
+
+
+@app.get("/api/smc-learning/attribution")
+def api_smc_learning_attribution(symbol: Optional[str] = None):
+    from learning.trade_store import load_trades_from_db
+    from learning.attribution import generate_attribution_report
+    
+    conn = get_db()
+    try:
+        df = load_trades_from_db(conn, symbol=symbol)
+        report = generate_attribution_report(df)
+        return sanitize_float_values(report)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to generate attribution: {str(e)}")
+    finally:
+        conn.close()
+
+
+def _build_smc_learning_health_payload(conn, symbol: Optional[str] = None, decay_window: int = 20) -> dict:
+    from learning.trade_store import load_trades_from_db
+    from learning.attribution import generate_attribution_report
+    from learning.calibration import calibrate_confluence_weights, calculate_kelly_fraction
+    from learning.decay_monitor import detect_edge_decay
+    from learning.cross_val import purged_train_test_split, estimate_backtest_overfitting
+    from learning.feature_importance import calculate_feature_importance
+
+    df = load_trades_from_db(conn, symbol=symbol)
+    if df.empty or len(df) < 5:
+        return {
+            "ok": False,
+            "symbol": symbol,
+            "reason": "Insufficient trade data for health report (need at least 5 trades)",
+            "overview": {"total_trades": len(df)},
+            "top_positive_factors": [],
+            "top_negative_factors": [],
+            "model_ranking": [],
+            "feature_importance": [],
+            "calibration": {"changes": [], "proposed_weights": {}, "kelly_cap_pct": 0.01},
+            "validation": {},
+            "decay": detect_edge_decay(df, window_size=max(2, decay_window)),
+        }
+
+    report = generate_attribution_report(df)
+    calibration = calibrate_confluence_weights(report)
+    wins_df = df[df["win"] == 1]
+    losses_df = df[df["win"] == 0]
+    win_rate = len(wins_df) / len(df)
+    avg_win_pnl = float(wins_df["pnl"].mean()) if not wins_df.empty else 0.0
+    avg_loss_pnl = float(losses_df["pnl"].mean()) if not losses_df.empty else 0.0
+    kelly_cap = calculate_kelly_fraction(
+        win_rate=win_rate,
+        avg_win_pnl=avg_win_pnl,
+        avg_loss_pnl=avg_loss_pnl,
+        fraction=0.25,
+    )
+
+    train_df, test_df = purged_train_test_split(df)
+    validation = {}
+    if not train_df.empty and not test_df.empty:
+        validation = estimate_backtest_overfitting(train_df["r_multiple"], test_df["r_multiple"])
+
+    importance = calculate_feature_importance(df)
+    decay = detect_edge_decay(df, window_size=max(2, decay_window))
+
+    factors = report.get("factors") or {}
+    factor_rows = []
+    for factor, metrics in factors.items():
+        factor_rows.append(
+            {
+                "factor": factor,
+                "count": metrics.get("count"),
+                "win_rate": metrics.get("win_rate"),
+                "expected_r": metrics.get("expected_r"),
+                "diff_expectancy": metrics.get("diff_expectancy"),
+            }
+        )
+    factor_rows.sort(key=lambda item: (item.get("diff_expectancy") if item.get("diff_expectancy") is not None else -999), reverse=True)
+    top_positive = [x for x in factor_rows if (x.get("diff_expectancy") or 0) >= 0][:5]
+    top_negative = sorted(
+        [x for x in factor_rows if (x.get("diff_expectancy") or 0) < 0],
+        key=lambda item: item.get("diff_expectancy") or 0,
+    )[:5]
+
+    models = report.get("models") or {}
+    model_rows = [
+        {
+            "model": model,
+            "count": metrics.get("count"),
+            "win_rate": metrics.get("win_rate"),
+            "expected_r": metrics.get("expected_r"),
+        }
+        for model, metrics in models.items()
+    ]
+    model_rows.sort(key=lambda item: (item.get("expected_r") if item.get("expected_r") is not None else -999), reverse=True)
+
+    return sanitize_float_values(
+        {
+            "ok": True,
+            "symbol": symbol,
+            "overview": {
+                "total_trades": report.get("total_trades"),
+                "win_rate": report.get("overall", {}).get("win_rate"),
+                "expectancy_r": report.get("overall", {}).get("expectancy_r"),
+                "profit_factor": report.get("overall", {}).get("profit_factor"),
+            },
+            "top_positive_factors": top_positive,
+            "top_negative_factors": top_negative,
+            "model_ranking": model_rows,
+            "feature_importance": importance.get("importances", []),
+            "feature_importance_method": importance.get("method", "insufficient_data"),
+            "calibration": {
+                "changes": calibration.get("changes", []),
+                "proposed_weights": calibration.get("proposed_weights", {}),
+                "kelly_cap_pct": kelly_cap,
+            },
+            "validation": validation,
+            "decay": decay,
+        }
+    )
+
+
+# ─────────────── SMC × crypto-api half-auto trading desk ───────────────
+
+def _crypto_api_client():
+    """Build an in-process CryptoApiClient wrapping the local FastAPI app.
+
+    Delegates to deps.make_crypto_api_client; kept as a thin alias so the
+    ~20 existing app.py call-sites stay unchanged.
+    """
+    return make_crypto_api_client(app)
+
+
+@app.get("/api/smc-crypto/scan")
+def api_smc_crypto_scan(
+    symbol: str = "BTC-USDT",
+    interval: str = "15m",
+    bars: int = 500,
+    min_confluence_score: int = 8,
+    min_rr: float = 1.5,
+    risk_pct: float = 0.02,
+    max_notional_usdt: float = 5000.0,
+):
+    """Run SMC engine + dry-run paper_execution. NO live order.
+
+    UI calls this to display a proposed entry + simulated fill so the
+    human can decide whether to confirm-and-execute.
+    """
+    from smc_unified_system import UnifiedTradingSession, UnifiedSessionConfig
+    api = _crypto_api_client()
+    cfg = UnifiedSessionConfig(
+        symbols=[symbol], interval=interval, bars=bars,
+        min_confluence_score=min_confluence_score, min_rr=min_rr,
+        risk_pct=risk_pct, max_notional_usdt=max_notional_usdt,
+    )
+    session = UnifiedTradingSession(api, cfg)
+    try:
+        decisions = session.propose_signals()
+        decisions = session.dry_run_signals(decisions)
+        return {
+            "symbol": symbol, "interval": interval, "bars": bars,
+            "decision": _smc_crypto_serialise(decisions[0]) if decisions else None,
+            "generated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"scan failed: {e}")
+    finally:
+        session.close()
+
+
+@app.post("/api/smc-crypto/execute")
+def api_smc_crypto_execute(payload: dict):
+    """Human-confirmed live order placement + acceptance audit.
+
+    Expects the same payload shape returned by /scan. Re-runs the
+    pipeline (so the entry is recomputed against current market) and
+    posts an order through the crypto-api. Returns acceptance verdict.
+    """
+    try:
+        from smc_unified_system import UnifiedTradingSession, UnifiedSessionConfig
+        symbol = payload.get("symbol", "BTC-USDT")
+        api = _crypto_api_client()
+        cfg = UnifiedSessionConfig(
+            symbols=[symbol],
+            interval=payload.get("interval", "15m"),
+            bars=int(payload.get("bars", 500)),
+            min_confluence_score=int(payload.get("min_confluence_score", 8)),
+            min_rr=float(payload.get("min_rr", 1.5)),
+            risk_pct=float(payload.get("risk_pct", 0.02)),
+            max_notional_usdt=float(payload.get("max_notional_usdt", 5000.0)),
+            strategy_id=payload.get("strategy_id", "smc.v2.ui"),
+        )
+        session = UnifiedTradingSession(api, cfg)
+        try:
+            out = session.run(place_live_orders=True)
+            return out
+        finally:
+            session.close()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"execute failed: {e}")
+
+
+# _portfolio_db_path now imported from deps (F1-cont).
+
+
+@app.post("/api/smc-crypto/auto-run")
+def api_smc_crypto_auto_run(payload: dict):
+    """One-button auto workflow — user supplies ONLY ``symbol``.
+
+    Everything else (interval / confluence / risk / sizing / cooldown) is
+    derived from a per-symbol asset-tier profile; pre-flight consults the
+    paper-acceptance history to decide dry-run vs live.
+    """
+    try:
+        from smc_auto_workflow import run_symbol
+        from dataclasses import asdict
+        import os
+        from datetime import datetime, UTC
+
+        payload_dict = payload or {}
+        symbol = payload_dict.get("symbol") or "ALL"
+        force_live = bool(payload_dict.get("force_live"))
+        ignore_cooldown = bool(payload_dict.get("ignore_cooldown"))
+        api = _crypto_api_client()
+
+        if symbol.upper() == "ALL":
+            symbols_str = os.environ.get("SMC_AUTOLEARN_SYMBOLS", "BTC-USDT,ETH-USDT,SOL-USDT,BNB-USDT,XRP-USDT")
+            active_symbols = [s.strip() for s in symbols_str.split(",") if s.strip()]
+            results = []
+            for sym in active_symbols:
+                res = run_symbol(
+                    api, sym,
+                    db_path=_portfolio_db_path(),
+                    force_live=force_live, ignore_cooldown=ignore_cooldown,
+                    journal_dir="tmp/smc_auto",
+                )
+                results.append(asdict(res))
+            return {
+                "success": True,
+                "is_all": True,
+                "started_at": datetime.now(UTC).isoformat(timespec="seconds"),
+                "results": results
+            }
+        else:
+            result = run_symbol(
+                api, symbol,
+                db_path=_portfolio_db_path(),
+                force_live=force_live, ignore_cooldown=ignore_cooldown,
+                journal_dir="tmp/smc_auto",
+            )
+            return asdict(result)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"auto-run failed: {e}")
+
+
+@app.get("/api/smc-crypto/profile")
+def api_smc_crypto_profile(symbol: str = "BTC-USDT"):
+    """Inspect what auto-workflow WOULD do for a symbol (no side effects)."""
+    try:
+        from smc_auto_workflow import profile_for_symbol, preflight, cooldown_remaining
+        from dataclasses import asdict
+        from deps import get_db
+        profile = profile_for_symbol(symbol)
+        conn = get_db(_portfolio_db_path())
+        conn.row_factory = sqlite3.Row
+        try:
+            v = preflight(conn, symbol)
+        finally:
+            conn.close()
+        return {
+            "symbol": symbol,
+            "profile": asdict(profile),
+            "preflight": {
+                "allowed_live": v.allowed_live, "reason": v.reason,
+                "last_conclusion": v.last_conclusion, "last_run_at": v.last_run_at,
+            },
+            "cooldown_seconds_remaining": cooldown_remaining(symbol, _portfolio_db_path(), profile),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"profile failed: {e}")
+
+
+@app.get("/api/smc-crypto/slippage-distribution")
+def api_smc_crypto_slippage_distribution():
+    """Audit fix P2-13: empirical slippage distribution per (symbol, side).
+
+    Returns p50/p75/p90/max bps from real /v1/fills joined with submitted
+    order prices. Replaces the hard-coded 0.05% slippage baseline.
+    """
+    try:
+        from learning.slippage_model import (
+            fetch_fills_and_orders, estimate_slippage_distribution,
+        )
+        api = _crypto_api_client()
+        fills, subs = fetch_fills_and_orders(api)
+        dist = estimate_slippage_distribution(fills, subs)
+        return {
+            "n_fills": len(fills),
+            "n_orders_with_price": len(subs),
+            "buckets": [
+                {"symbol": k[0], "side": k[1], **v}
+                for k, v in sorted(dist.items())
+            ],
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"slippage failed: {e}")
+
+
+@app.get("/api/smc-crypto/mae-mfe-calibration")
+def api_smc_crypto_mae_mfe_calibration(symbol: Optional[str] = None):
+    """Audit fix P2-12: per-(model, direction) stop/target reverse-engineered
+    from winner MAE/MFE percentiles.
+
+    Returns table the runner uses to rewrite SMC's fixed 5%/2R defaults.
+    """
+    try:
+        from learning.mae_mfe_calibration import (
+            build_model_calibration_table, calibration_summary,
+        )
+        from smc_quant import read_trade_ledger
+        records = read_trade_ledger(LedgerPaths.training_ledger(), symbol=symbol)
+        table = build_model_calibration_table(records)
+        return {
+            "n_records": len(records),
+            "model_count": len(table),
+            "table": calibration_summary(table),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"mae-mfe calibration failed: {e}")
+
+
+@app.get("/api/smc-crypto/score-calibration")
+def api_smc_crypto_score_calibration(symbol: Optional[str] = None):
+    """Audit fix P2-11: empirical score → win-rate from the ledger.
+
+    Returns the calibrated mapping + min_score recommendations for
+    common target win-rates (50/55/60/65%).
+    """
+    try:
+        from learning.score_calibration import calibration_diagnostics
+        from smc_quant import read_trade_ledger
+        records = read_trade_ledger(LedgerPaths.training_ledger(), symbol=symbol)
+        return calibration_diagnostics(records)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"calibration failed: {e}")
+
+
+@app.get("/api/smc-crypto/missed-signals")
+def api_smc_crypto_missed_signals(symbol: str = "BTC-USDT", limit: int = 50):
+    """Audit fix P2-15: opportunity-cost signals (qualified candidates that
+    fell below the live threshold but were never executed)."""
+    try:
+        from pathlib import Path
+        import json as _json
+        p = Path("tmp") / f"missed_signals_{symbol.replace('/', '-')}.jsonl"
+        if not p.exists():
+            return {"symbol": symbol, "count": 0, "signals": []}
+        rows: list[dict] = []
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(_json.loads(line))
+            except Exception:
+                continue
+        rows.reverse()
+        return {"symbol": symbol, "count": len(rows), "signals": rows[: int(limit)]}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"missed-signals failed: {e}")
+
+
+@app.post("/api/smc-crypto/reconcile")
+def api_smc_crypto_reconcile(payload: Optional[dict] = None):
+    """Audit fix P0-2: poll /v1/fills and resolve pending paper trades.
+
+    Walks the paper ledger, for each ``outcome="pending"`` row matches the
+    corresponding fills + current ticker and patches outcome → target /
+    stop / flat with a real r_multiple. Without this, live paper signals
+    never reach the learning loop.
+    """
+    try:
+        from smc_paper_reconciler import reconcile_paper_trades
+        from dataclasses import asdict
+        api = _crypto_api_client()
+        payload = payload or {}
+        symbols = payload.get("symbols")
+        stale_minutes = int(payload.get("stale_minutes", 720))
+        ledger = payload.get("ledger_path") or LedgerPaths.paper_trades()
+        res = reconcile_paper_trades(
+            api, ledger, symbols=symbols, stale_minutes=stale_minutes,
+        )
+        return asdict(res)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"reconcile failed: {e}")
+
+
+@app.get("/api/smc-crypto/training-history")
+def api_smc_crypto_training_history(symbol: Optional[str] = None, limit: int = 50):
+    """Per-tick learning history with deltas and outcomes."""
+    try:
+        from smc_training_history import load_training_history, summarize_training_history
+        conn = get_db()
+        try:
+            return {
+                "summary": summarize_training_history(conn, symbol=symbol),
+                "ticks": load_training_history(conn, symbol=symbol, limit=limit),
+            }
+        finally:
+            conn.close()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"history failed: {e}")
+
+
+@app.get("/api/smc-crypto/all-symbols-overview")
+def api_smc_crypto_all_symbols_overview():
+    """一次性回傳所有幣種的學習狀態、最優策略參數（含學習後覆寫的時框）與即時 KPI 摘要。
+    
+    供前端「全幣種即時交易概覽」Dashboard 使用，避免需要逐一查詢每個幣種。
+    """
+    SYMBOLS = ["BTC-USDT", "ETH-USDT", "SOL-USDT", "BNB-USDT", "XRP-USDT"]
+    try:
+        import json as _json
+        from smc_auto_workflow import profile_for_symbol, load_latest_adaptive_runtime_patch
+        from smc_training_history import summarize_training_history
+        from dataclasses import asdict
+
+        conn = get_db()
+        results = []
+        try:
+            for sym in SYMBOLS:
+                item = {"symbol": sym}
+                try:
+                    # 1. 基本策略 profile（靜態配置）
+                    profile = profile_for_symbol(sym)
+                    item["profile"] = asdict(profile)
+                except Exception as e:
+                    item["profile"] = {"error": str(e)}
+
+                try:
+                    # 2. 從資料庫讀取最新自適應 runtime patch（包含學習後最優時框）
+                    patch = load_latest_adaptive_runtime_patch(conn, sym)
+                    strategy_patch = patch.get("strategy") or {}
+                    state_patch = patch.get("state") or {}
+                    risk_patch = patch.get("risk") or {}
+                    probe_cap = float(risk_patch.get("probe_notional_cap_usdt") or 11.0)
+                    probe_cap = max(5.5, min(probe_cap, 1000.0))
+                    item["adaptive_patch"] = {
+                        "optimal_interval": strategy_patch.get("optimal_interval"),
+                        "min_confluence_score": strategy_patch.get("min_confluence_score"),
+                        "min_rr": strategy_patch.get("min_rr"),
+                        "risk_pct": strategy_patch.get("risk_pct"),
+                        "risk_multiplier": risk_patch.get("risk_multiplier"),
+                        "probe_notional_cap_usdt": probe_cap,
+                        "mode": state_patch.get("mode"),
+                    }
+                except Exception as e:
+                    item["adaptive_patch"] = {"error": str(e)}
+
+                try:
+                    # 3. 訓練歷史摘要（KPI）
+                    summary = summarize_training_history(conn, symbol=sym)
+                    latest = (summary or {}).get("latest") or {}
+                    item["kpi"] = {
+                        "equity_usdt": latest.get("equity_usdt"),
+                        "equity_delta_usdt": latest.get("equity_delta_usdt"),
+                        "realized_pnl_usdt": latest.get("realized_pnl_usdt"),
+                        "unrealized_pnl_usdt": latest.get("unrealized_pnl_usdt"),
+                        "total_fills": latest.get("total_fills"),
+                        "winning_fills": latest.get("winning_fills"),
+                        "ledger_size": latest.get("ledger_size"),
+                        "state": latest.get("state"),
+                        "expected_R": summary.get("avg_expected_R"),
+                        "win_rate": summary.get("avg_win_rate"),
+                        "total_ticks": summary.get("total_ticks"),
+                        "learning_indicator": latest.get("learning_indicator"),
+                        "global_training_sample_size": (
+                            summary.get("latest_training") or {}
+                        ).get("global_training_sample_size"),
+                        "global_training_adopted": (
+                            summary.get("latest_training") or {}
+                        ).get("global_training_adopted"),
+                        "global_training_mode": (
+                            summary.get("latest_training") or {}
+                        ).get("global_training_mode"),
+                        "global_training_verdict_reason": (
+                            summary.get("latest_training") or {}
+                        ).get("global_training_verdict_reason"),
+                    }
+                except Exception as e:
+                    item["kpi"] = {"error": str(e)}
+
+                results.append(item)
+        finally:
+            conn.close()
+
+        return {"symbols": results, "generated_at": datetime.now(UTC).isoformat()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"all-symbols-overview failed: {e}")
+
+
+@app.get("/api/smc-crypto/fills-and-strategy-pnl")
+def api_smc_crypto_fills_and_strategy_pnl():
+    """Returns execution fills of all symbols and strategy performance from training ledger."""
+    try:
+        # 1. Query all fills from database (crypto_fills)
+        conn = get_db()
+        fills_list = []
+        try:
+            conn.row_factory = sqlite3.Row
+            c = conn.cursor()
+            rows = c.execute("SELECT * FROM crypto_fills ORDER BY executed_at DESC").fetchall()
+            fills_list = [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+        # 2. Compute strategy performance from smc_training_ledger.jsonl
+        import json
+        from pathlib import Path
+        
+        strategy_stats = {}
+        ledger_path = Path(LedgerPaths.training_ledger())
+        if ledger_path.exists():
+            try:
+                with open(ledger_path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        if not line.strip():
+                            continue
+                        try:
+                            trade = json.loads(line)
+                            model = trade.get("model", "unknown")
+                            r_multiple = float(trade.get("r_multiple") or 0.0)
+                            pnl_usdt = float(trade.get("pnl_usdt") or 0.0)
+                            
+                            stats = strategy_stats.setdefault(model, {
+                                "model": model,
+                                "total_trades": 0,
+                                "total_pnl_r": 0.0,
+                                "total_pnl_usdt": 0.0,
+                                "win_trades": 0,
+                                "loss_trades": 0,
+                                "flat_trades": 0,
+                                "symbol_breakdown": {}
+                            })
+                            
+                            stats["total_trades"] += 1
+                            stats["total_pnl_r"] += r_multiple
+                            stats["total_pnl_usdt"] += pnl_usdt
+                            
+                            if r_multiple > 0.0:
+                                stats["win_trades"] += 1
+                            elif r_multiple < 0.0:
+                                stats["loss_trades"] += 1
+                            else:
+                                stats["flat_trades"] += 1
+                                
+                            sym = trade.get("symbol", "unknown")
+                            sym_stats = stats["symbol_breakdown"].setdefault(sym, {
+                                "total_trades": 0,
+                                "total_pnl_r": 0.0,
+                                "win_trades": 0,
+                                "loss_trades": 0
+                            })
+                            sym_stats["total_trades"] += 1
+                            sym_stats["total_pnl_r"] += r_multiple
+                            if r_multiple > 0.0:
+                                sym_stats["win_trades"] += 1
+                            elif r_multiple < 0.0:
+                                sym_stats["loss_trades"] += 1
+                                
+                        except Exception:
+                            continue
+            except Exception:
+                pass
+
+        strategy_list = []
+        for model, stats in strategy_stats.items():
+            total = stats["total_trades"]
+            stats["win_rate"] = stats["win_trades"] / total if total > 0 else 0.0
+            stats["avg_r"] = stats["total_pnl_r"] / total if total > 0 else 0.0
+            
+            for sym, sym_stats in stats["symbol_breakdown"].items():
+                sym_total = sym_stats["total_trades"]
+                sym_stats["win_rate"] = sym_stats["win_trades"] / sym_total if sym_total > 0 else 0.0
+                sym_stats["avg_r"] = sym_stats["total_pnl_r"] / sym_total if sym_total > 0 else 0.0
+                
+            strategy_list.append(stats)
+
+        strategy_list.sort(key=lambda x: x["total_pnl_r"], reverse=True)
+
+        return {
+            "success": True,
+            "fills": fills_list,
+            "strategy_pnl": strategy_list,
+            "generated_at": datetime.now(UTC).isoformat()
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"fills-and-strategy-pnl failed: {e}")
+
+
+
+
+
+@app.post("/api/smc-crypto/auto-learn-tick")
+def api_smc_crypto_auto_learn_tick(payload: dict):
+    """One tick of the self-learning loop for a single symbol.
+
+    Front-end calls this every 30-60 seconds (or on demand). Each tick:
+      1. Runs a short training cycle (backtest + scenarios + acceptance ingest)
+      2. Builds the 7-layer learning report
+      3. Determines system state:
+         - LEARNING       sample < 30, still collecting
+         - VALIDATING     sample OK but ≥1 validation gate fails
+         - READY          all 5 gates green, awaiting next live signal
+         - TRADING        just placed a live order this tick
+         - PAUSED         cooldown or kill-switch active
+      4. If READY and the auto workflow has a qualified entry → fires live
+      5. Returns a compact progress payload for the UI
+    """
+    try:
+        from smc_training_loop import run_training_cycle
+        from smc_learning_orchestrator import build_learning_report
+        from smc_auto_workflow import run_symbol, profile_for_symbol, cooldown_remaining
+        from dataclasses import asdict
+
+        symbol = (payload or {}).get("symbol") or "BTC-USDT"
+        do_train = bool((payload or {}).get("train", True))
+        api = _crypto_api_client()
+        db = _portfolio_db_path()
+        profile = profile_for_symbol(symbol)
+
+        from smc_auto_workflow import load_latest_adaptive_runtime_patch
+        conn = get_db()
+        try:
+            patch = load_latest_adaptive_runtime_patch(conn, symbol)
+        finally:
+            conn.close()
+        optimal_interval = (patch.get("strategy") or {}).get("optimal_interval")
+        interval = optimal_interval if optimal_interval else profile.interval
+
+        train_out = None
+        if do_train:
+            train_out = run_training_cycle(api, [symbol], db_path=db,
+                                              interval=interval,
+                                              bars=min(profile.bars, 300))
+        training_meta = (train_out or {}).get("training") or {}
+        audit_meta = (train_out or {}).get("audit") or {}
+        training_weights_changed = list(training_meta.get("weights_changed") or [])
+
+        report = build_learning_report(ledger_path=LedgerPaths.training_ledger(),
+                                          db_path=db, symbol=symbol)
+        crit = report.promotion_decision.get("criteria", {})
+        passed_gates = sum(1 for v in crit.values() if v)
+        total_gates = len(crit)
+
+        last_action = None
+        live_order = None
+        cd = cooldown_remaining(symbol, db, profile)
+
+        global_mode = (patch.get("state") or {}).get("mode", "DRY_RUN")
+
+        if cd and cd > 0:
+            state = "PAUSED"
+            next_action = f"cooldown 剩 {cd}s"
+        elif global_mode == "VALIDATING_PROBE":
+            # VALIDATING_PROBE 狀態下，依然要跑 auto-workflow 進行前向探索單
+            wf = run_symbol(api, symbol, db_path=db, journal_dir="tmp/smc_auto")
+            wf_d = asdict(wf)
+            last_action = wf_d
+            unified = wf_d.get("unified") or {}
+            dec = (unified.get("decisions") or [{}])[0]
+            if dec.get("action") == "placed":
+                state = "TRADING"
+                next_action = "VALIDATING_PROBE 已送探索單"
+                lo = dec.get("live_order") or {}
+                if lo.get("status") in (200, 201):
+                    live_order = lo.get("payload")
+            else:
+                state = "VALIDATING_PROBE"
+                next_action = f"探索中 ({passed_gates}/{total_gates} 驗證閘)"
+        elif not report.promotion_decision.get("can_promote"):
+            if report.sample_size < 30:
+                state = "LEARNING"
+                next_action = f"累積樣本中 {report.sample_size}/30"
+            else:
+                state = "VALIDATING"
+                next_action = f"通過 {passed_gates}/{total_gates} 驗證閘"
+        else:
+            # All 5 gates green → run actual auto-workflow
+            wf = run_symbol(api, symbol, db_path=db, journal_dir="tmp/smc_auto")
+            wf_d = asdict(wf)
+            last_action = wf_d
+            unified = wf_d.get("unified") or {}
+            dec = (unified.get("decisions") or [{}])[0]
+            if dec.get("action") == "placed":
+                state = "TRADING"
+                next_action = "已送單"
+                lo = dec.get("live_order") or {}
+                if lo.get("status") in (200, 201):
+                    live_order = lo.get("payload")
+            else:
+                state = "READY"
+                next_action = "等待合格信號"
+
+        import time as _time
+        tick_started = _time.time()
+        tick_response = {
+            "tick_time": datetime.now().isoformat(timespec="seconds"),
+            "symbol": symbol,
+            "state": state,
+            "next_action": next_action,
+            "progress": {
+                "ledger_size": report.sample_size,
+                "ledger_target": 30,
+                "validation_passed": passed_gates,
+                "validation_total": total_gates,
+                "validation_criteria": crit,
+                "validation_blockers": report.promotion_decision.get("reasons", []),
+                "learning_indicator": report.learning_indicator,
+                "can_promote": report.promotion_decision.get("can_promote"),
+            },
+            "training_summary": {
+                "trades_added": sum(bt.get("trades_settled", 0)
+                                      for bt in (train_out or {}).get("backtests", [])),
+                "elapsed": (train_out or {}).get("elapsed_seconds"),
+                "scope": "global_ledger",
+                "symbol_report_sample_size": report.sample_size,
+                "global_training_sample_size": training_meta.get("sample_size"),
+                "global_training_adopted": training_meta.get("adopted"),
+                "global_training_verdict": training_meta.get("verdict") or {},
+                "global_training_mode": (training_meta.get("adaptive_state") or {}).get("mode"),
+                "global_training_weights_changed": training_weights_changed,
+                "global_training_weights_changed_count": len(training_weights_changed),
+                "global_training_strategy_yaml_updated": training_meta.get("strategy_yaml_updated"),
+                "global_audit_indicator": audit_meta.get("learning_indicator"),
+                "global_audit_ledger_size": audit_meta.get("ledger_size"),
+                "global_audit_delta_expected_R": audit_meta.get("delta_expected_R"),
+                "global_audit_notes": audit_meta.get("notes") or [],
+            } if train_out else None,
+            "live_order": live_order,
+            "last_action": last_action,
+        }
+
+        # Persist this tick + compute throttling interval + P&L snapshot
+        try:
+            from smc_training_history import record_tick, compute_pnl_snapshot
+            from dataclasses import asdict as _asdict
+            report_dict = _asdict(report)
+            # Audit fix: pass conn so baseline reads/seeds from
+            # smc_baseline_equity (no more fictitious $100k).
+            conn_h = get_db()
+            pnl_snap = compute_pnl_snapshot(api, conn=conn_h)
+            tick_response["pnl"] = pnl_snap
+            try:
+                rec = record_tick(
+                    conn_h, symbol=symbol, state=state,
+                    tick_payload=tick_response,
+                    learning_report=report_dict,
+                    training_summary=tick_response.get("training_summary"),
+                    elapsed=_time.time() - tick_started,
+                    pnl_snapshot=pnl_snap,
+                )
+                tick_response["history"] = {
+                    "next_interval_seconds": rec.next_interval_seconds,
+                    "ledger_delta": rec.ledger_delta,
+                    "expected_R": rec.expected_R,
+                    "expected_R_delta": rec.expected_R_delta,
+                    "win_rate": rec.win_rate,
+                    "sharpe": rec.sharpe,
+                    "weights_changed": rec.weights_changed,
+                    "equity_usdt": getattr(rec, "equity_usdt", None),
+                    "equity_delta_usdt": getattr(rec, "equity_delta_usdt", None),
+                    "realized_pnl_usdt": getattr(rec, "realized_pnl_usdt", None),
+                    "unrealized_pnl_usdt": getattr(rec, "unrealized_pnl_usdt", None),
+                    "total_fills": getattr(rec, "total_fills", 0),
+                    "winning_fills": getattr(rec, "winning_fills", 0),
+                }
+            finally:
+                conn_h.close()
+        except Exception as exc:
+            tick_response["history"] = {"error": repr(exc)}
+
+        return tick_response
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"auto-learn-tick failed: {e}")
+
+
+# 歷史資料學習背景行程狀態管理
+import os
+import sys
+import subprocess
+import signal
+
+class HistoricalRelearnManager:
+    def __init__(self):
+        self.process = None
+        self.symbols = []
+        self.start_time = None
+        self.log_file = BASE / "tmp" / "historical_relearn.log"
+
+    def is_running(self):
+        if self.process is None:
+            return False
+        # 檢查子行程是否已結束
+        ret = self.process.poll()
+        return ret is None
+
+_relearn_manager = HistoricalRelearnManager()
+
+
+@app.post("/api/smc-crypto/historical-relearn/start")
+def api_smc_crypto_historical_relearn_start(payload: dict):
+    """一鍵啟動背景歷史數據學習工作流"""
+    if _relearn_manager.is_running():
+        return {"status": "already_running", "message": "歷史學習工作流正在執行中"}
+
+    symbols = payload.get("symbols", "BTC-USDT,ETH-USDT,SOL-USDT,BNB-USDT,XRP-USDT")
+    # 確保 symbols 是合法格式
+    symbol_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    if not symbol_list:
+        raise HTTPException(400, "無效的 symbols")
+
+    # 確保 tmp 目錄存在
+    tmp_dir = BASE / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    
+    log_file_path = _relearn_manager.log_file
+    # 清空日誌檔案
+    with open(log_file_path, "w", encoding="utf-8") as f:
+        f.write(f"=== 歷史學習工作流啟動 ({datetime.now().isoformat()}) ===\n")
+        f.write(f"目標幣種: {', '.join(symbol_list)}\n\n")
+
+    # 使用 Popen 啟動 reset_and_relearn.py
+    script_path = BASE / "scratch" / "reset_and_relearn.py"
+    
+    cmd = [
+        sys.executable,
+        "-u", # 無緩衝輸出
+        str(script_path),
+        "--symbols", ",".join(symbol_list)
+    ]
+    
+    try:
+        # 開啟 log 檔案供子行程寫入
+        log_fh = open(log_file_path, "a", encoding="utf-8")
+        if sys.platform != "win32":
+            proc = subprocess.Popen(
+                cmd,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                cwd=str(BASE),
+                preexec_fn=os.setsid
+            )
+        else:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                cwd=str(BASE)
+            )
+        
+        _relearn_manager.process = proc
+        _relearn_manager.symbols = symbol_list
+        _relearn_manager.start_time = time.time()
+        
+        return {
+            "status": "started",
+            "message": "歷史學習工作流已啟動",
+            "symbols": symbol_list
+        }
+    except Exception as e:
+        raise HTTPException(500, f"啟動歷史學習失敗: {e}")
+
+
+@app.post("/api/smc-crypto/historical-relearn/stop")
+def api_smc_crypto_historical_relearn_stop():
+    """停止歷史數據學習工作流"""
+    if not _relearn_manager.is_running():
+        return {"status": "not_running", "message": "歷史學習工作流並未執行"}
+
+    proc = _relearn_manager.process
+    try:
+        if sys.platform != "win32":
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            proc.terminate()
+        
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            if sys.platform != "win32":
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                proc.kill()
+            proc.wait()
+
+        # 寫入日誌通知被手動中止
+        log_file_path = _relearn_manager.log_file
+        if log_file_path.exists():
+            with open(log_file_path, "a", encoding="utf-8") as f:
+                f.write(f"\n\n=== 歷史學習工作流已被手動中止 ({datetime.now().isoformat()}) ===\n")
+
+        return {"status": "stopped", "message": "歷史學習工作流已被手動中止"}
+    except Exception as e:
+        raise HTTPException(500, f"中止歷史學習失敗: {e}")
+
+
+@app.get("/api/smc-crypto/historical-relearn/status")
+def api_smc_crypto_historical_relearn_status(offset: int = 0):
+    """查詢歷史數據學習工作流狀態與增量日誌"""
+    running = _relearn_manager.is_running()
+    exit_code = None
+    if _relearn_manager.process is not None:
+        exit_code = _relearn_manager.process.poll()
+
+    log_file_path = _relearn_manager.log_file
+    logs = ""
+    new_offset = offset
+
+    if log_file_path.exists():
+        try:
+            file_size = log_file_path.stat().st_size
+            if file_size > offset:
+                with open(log_file_path, "r", encoding="utf-8", errors="ignore") as f:
+                    f.seek(offset)
+                    logs = f.read()
+                    new_offset = f.tell()
+            elif file_size < offset:
+                with open(log_file_path, "r", encoding="utf-8", errors="ignore") as f:
+                    logs = f.read()
+                    new_offset = f.tell()
+        except Exception as e:
+            logs = f"\n[讀取日誌出錯: {e}]\n"
+
+    elapsed = 0.0
+    if _relearn_manager.start_time is not None:
+        if running:
+            elapsed = time.time() - _relearn_manager.start_time
+        else:
+            if log_file_path.exists():
+                elapsed = max(0.0, log_file_path.stat().st_mtime - _relearn_manager.start_time)
+
+    return {
+        "running": running,
+        "exit_code": exit_code,
+        "symbols": _relearn_manager.symbols,
+        "elapsed": elapsed,
+        "logs": logs,
+        "new_offset": new_offset
+    }
+
+
+@app.post("/api/smc-crypto/train")
+def api_smc_crypto_train(payload: dict):
+    """Auto-backtest + closed-loop calibration + scenario evidence ingest.
+
+    Runs the full §10 + §18 + paper-acceptance training cycle on the
+    chosen symbols. If `verdict.adopt=True`, ``config/strategy.yaml``
+    confluence weights are rewritten and re-applied to the live module.
+    """
+    try:
+        from smc_training_loop import run_training_cycle
+        symbols = (payload or {}).get("symbols") or [(payload or {}).get("symbol") or "BTC-USDT"]
+        interval = (payload or {}).get("interval") or "1h"
+        bars = int((payload or {}).get("bars") or 500)
+        api = _crypto_api_client()
+        return run_training_cycle(api, symbols, db_path=_portfolio_db_path(),
+                                    interval=interval, bars=bars,
+                                    ledger_path=LedgerPaths.training_ledger())
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"train failed: {e}")
+
+
+
+@app.post("/api/smc-crypto/obsidian-sync")
+def api_smc_crypto_obsidian_sync(payload: Optional[dict] = None):
+    """Export every SMC × crypto-api × acceptance artifact to Obsidian Vault.
+
+    Triggers 6 writers in one shot:
+      • system-inventory       → SMC/系統盤點.md
+      • acceptance verdicts    → SMC/Acceptance/<run_key>.md
+      • learning report        → SMC/Learning/<ts>.md
+      • crypto desk snapshot   → SMC/Crypto/持倉快照.md
+      • training cycle         → SMC/Training/<ts>.md (if run requested)
+      • unified session        → SMC/Sessions/<ts>.md (if run requested)
+    """
+    vault = _get_vault()
+    if not vault:
+        raise HTTPException(400, "obsidian_vault_path 未設定或路徑不存在")
+    payload = payload or {}
+    written: dict[str, int] = {}
+    try:
+        # 1) system inventory
+        from smc_system_inventory import build_inventory, render_inventory_markdown
+        inv = build_inventory()
+        md = render_inventory_markdown(inv)
+        _obsidian_write_system_inventory(vault, inv, md)
+        written["system_inventory"] = 1
+
+        # 2) acceptance verdicts (last N)
+        from paper_acceptance_store import load_acceptance_reports
+        conn = get_db()
+        try:
+            reports = load_acceptance_reports(conn,
+                                                symbol=payload.get("symbol"),
+                                                limit=int(payload.get("acceptance_limit", 20)))
+            for r in reports:
+                _obsidian_write_acceptance_run(vault, r)
+            written["acceptance_runs"] = len(reports)
+        finally:
+            conn.close()
+
+        # 3) learning report (orchestrator)
+        from smc_learning_orchestrator import build_learning_report
+        from dataclasses import asdict
+        lr = build_learning_report(
+            ledger_path=LedgerPaths.training_ledger(),
+            db_path=_portfolio_db_path(),
+            symbol=payload.get("symbol"),
+        )
+        _obsidian_write_learning_report(vault, asdict(lr))
+        written["learning_reports"] = 1
+
+        # 4) crypto desk snapshot
+        api = _crypto_api_client()
+        b = api.balances()
+        oo = api.open_orders(payload.get("symbol"))
+        fills = api._request("GET", "/fills",
+                              params={"symbol": payload.get("symbol")} if payload.get("symbol") else None)
+        def _extract(p, *keys):
+            if isinstance(p, dict):
+                d = p.get("data")
+                if isinstance(d, dict):
+                    for k in keys:
+                        if k in d: return d.get(k) or []
+                if isinstance(d, list): return d
+                for k in keys:
+                    if k in p: return p.get(k) or []
+            return p or []
+        snapshot = {
+            "balances": _extract(b.get("payload"), "balances"),
+            "open_orders": _extract(oo.get("payload"), "orders"),
+            "recent_fills": _extract(fills.get("payload"), "fills")[:20],
+            "generated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        _obsidian_write_crypto_desk_snapshot(vault, snapshot)
+        written["crypto_desk_snapshot"] = 1
+
+        # 5) (optional) training cycle if requested
+        if payload.get("include_training"):
+            from smc_training_loop import run_training_cycle
+            symbols = payload.get("symbols") or ["BTC-USDT"]
+            tcycle = run_training_cycle(api, symbols, db_path=_portfolio_db_path(),
+                                          interval=payload.get("interval", "1h"),
+                                          bars=int(payload.get("bars", 500)))
+            _obsidian_write_training_cycle(vault, tcycle)
+            written["training_cycles"] = 1
+
+        # 6) (optional) unified session
+        if payload.get("include_session"):
+            from smc_unified_system import UnifiedTradingSession, UnifiedSessionConfig
+            sym = payload.get("symbol", "BTC-USDT")
+            cfg = UnifiedSessionConfig(
+                symbols=[sym], paper_db_path=_portfolio_db_path(),
+            )
+            sess = UnifiedTradingSession(api, cfg)
+            try:
+                ses_result = sess.run(place_live_orders=False)
+                _obsidian_write_unified_session(vault, ses_result)
+                written["unified_sessions"] = 1
+            finally:
+                sess.close()
+
+        return {
+            "success": True,
+            "vault_path": str(vault),
+            "written": written,
+            "generated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"obsidian sync failed: {e}")
+
+
+@app.get("/api/smc-crypto/acceptance-evidence")
+def api_smc_crypto_acceptance_evidence(symbol: Optional[str] = None):
+    """Show paper-acceptance evidence accumulated by the training/auto
+    loops (uses the merged-but-previously-idle telemetry tables)."""
+    try:
+        from paper_acceptance_metrics import summarize_acceptance_telemetry
+        from paper_acceptance_scenarios import summarize_scenario_evidence
+        conn = get_db()
+        try:
+            telemetry = summarize_acceptance_telemetry(conn, symbol=symbol)
+            scenarios = summarize_scenario_evidence(conn, symbol=symbol)
+            return {"telemetry": telemetry, "scenarios": scenarios}
+        finally:
+            conn.close()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"evidence fetch failed: {e}")
+
+
+@app.get("/api/smc-crypto/state")
+def api_smc_crypto_state(symbol: Optional[str] = None):
+    """Snapshot of crypto account state: balances + open orders + historical orders + recent fills."""
+    try:
+        api = _crypto_api_client()
+        b = api.balances()
+        oo = api.open_orders(symbol)
+        fills = api._request("GET", "/fills", params={"symbol": symbol} if symbol else None)
+        ho = api._request("GET", "/orders", params={"symbol": symbol} if symbol else None)
+        def _extract(payload, *keys):
+            if not isinstance(payload, dict):
+                return payload or []
+            d = payload.get("data") if isinstance(payload.get("data"), (dict, list)) else None
+            if isinstance(d, dict):
+                for k in keys:
+                    if k in d: return d.get(k) or []
+            if isinstance(d, list): return d
+            for k in keys:
+                if k in payload: return payload.get(k) or []
+            return []
+        return {
+            "balances": _extract(b.get("payload"), "balances"),
+            "open_orders": _extract(oo.get("payload"), "orders"),
+            "historical_orders": _extract(ho.get("payload"), "orders")[:50],
+            "recent_fills": _extract(fills.get("payload"), "fills")[:20],
+            "generated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"state fetch failed: {e}")
+
+
+@app.get("/api/smc-crypto/acceptance")
+def api_smc_crypto_acceptance(symbol: Optional[str] = None, limit: int = 20):
+    """Recent paper-acceptance runs for the crypto desk."""
+    try:
+        from paper_acceptance_store import load_acceptance_reports
+        conn = get_db()
+        try:
+            reports = load_acceptance_reports(conn, symbol=symbol, limit=limit)
+            return {
+                "count": len(reports),
+                "reports": [
+                    {
+                        "run_key": r.get("run_key"),
+                        "symbol": r.get("symbol"),
+                        "conclusion": r.get("conclusion"),
+                        "gate_count": r.get("gate_count"),
+                        "blocking_issue_count": r.get("blocking_issue_count"),
+                        "metrics": r.get("metrics"),
+                        "created_at": r.get("created_at"),
+                    }
+                    for r in reports
+                ],
+            }
+        finally:
+            conn.close()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"acceptance fetch failed: {e}")
+
+
+def _smc_crypto_serialise(decision) -> dict:
+    """Trim a SymbolDecision dataclass for the UI."""
+    from dataclasses import asdict
+    d = asdict(decision)
+    entry = d.get("entry") or {}
+    if "_raw" in entry: entry.pop("_raw", None)
+    return d
+
+
+@app.get("/api/smc-learning/health")
+def api_smc_learning_health(symbol: Optional[str] = None, decay_window: int = 20):
+    conn = get_db()
+    try:
+        return _build_smc_learning_health_payload(conn, symbol=symbol, decay_window=max(2, min(int(decay_window), 200)))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to build health report: {str(e)}")
+    finally:
+        conn.close()
+
+
+@app.get("/api/smc-learning/report/html", response_class=HTMLResponse)
+def api_smc_learning_report_html(symbol: Optional[str] = None, decay_window: int = 20):
+    conn = get_db()
+    try:
+        payload = _build_smc_learning_health_payload(conn, symbol=symbol, decay_window=max(2, min(int(decay_window), 200)))
+    finally:
+        conn.close()
+    title = f"SMC Strategy Health Report - {symbol.upper()}" if symbol else "SMC Strategy Health Report"
+    return HTMLResponse(build_smc_learning_health_report_html(payload, title=title))
+
+
+def _build_smc_daily_report_payload(
+    conn,
+    scope: str = "all",
+    period: str = "6mo",
+    limit_runs: int = 200,
+    swing_length: int = 5,
+    internal_swing_length: int = 3,
+    close_break: bool = True,
+    account_equity: float = 100_000,
+    risk_pct: float = 0.01,
+    decay_window: int = 20,
+) -> dict:
+    scan = api_smc_scan(
+        scope=scope,
+        period=period,
+        swing_length=swing_length,
+        internal_swing_length=internal_swing_length,
+        close_break=close_break,
+        account_equity=account_equity,
+        risk_pct=risk_pct,
+    )
+    backtest = summarize_backtest_report(conn, symbol=None, limit_runs=max(1, min(int(limit_runs), 1000)))
+    health = _build_smc_learning_health_payload(conn, symbol=None, decay_window=max(2, min(int(decay_window), 200)))
+    overview = {
+        "backtest_run_count": backtest.get("run_count"),
+        "backtest_trade_count": backtest.get("trade_count"),
+        "health_win_rate": (health.get("overview") or {}).get("win_rate"),
+        "health_expectancy_r": (health.get("overview") or {}).get("expectancy_r"),
+        "kelly_cap_pct": (health.get("calibration") or {}).get("kelly_cap_pct"),
+        "overfitting_risk_level": (health.get("validation") or {}).get("overfitting_risk_level"),
+        "is_decaying": (health.get("decay") or {}).get("is_decaying"),
+    }
+    return sanitize_float_values(
+        {
+            "scope": scope,
+            "period": period,
+            "overview": overview,
+            "scan": scan,
+            "backtest": backtest,
+            "health": health,
+            "top_signals": (scan.get("results") or [])[:10],
+            "top_backtests": (backtest.get("symbols") or [])[:10],
+            "recent_runs": (backtest.get("latest_runs") or [])[:10],
+        }
+    )
+
+
+@app.get("/api/smc-daily-report")
+def api_smc_daily_report(
+    scope: str = "all",
+    period: str = "6mo",
+    limit_runs: int = 200,
+    swing_length: int = 5,
+    internal_swing_length: int = 3,
+    close_break: bool = True,
+    account_equity: float = 100_000,
+    risk_pct: float = 0.01,
+    decay_window: int = 20,
+):
+    conn = get_db()
+    try:
+        return _build_smc_daily_report_payload(
+            conn,
+            scope=scope,
+            period=period,
+            limit_runs=limit_runs,
+            swing_length=swing_length,
+            internal_swing_length=internal_swing_length,
+            close_break=close_break,
+            account_equity=account_equity,
+            risk_pct=risk_pct,
+            decay_window=decay_window,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to build daily report: {str(e)}")
+    finally:
+        conn.close()
+
+
+@app.get("/api/smc-daily-report/html", response_class=HTMLResponse)
+def api_smc_daily_report_html(
+    scope: str = "all",
+    period: str = "6mo",
+    limit_runs: int = 200,
+    swing_length: int = 5,
+    internal_swing_length: int = 3,
+    close_break: bool = True,
+    account_equity: float = 100_000,
+    risk_pct: float = 0.01,
+    decay_window: int = 20,
+):
+    conn = get_db()
+    try:
+        payload = _build_smc_daily_report_payload(
+            conn,
+            scope=scope,
+            period=period,
+            limit_runs=limit_runs,
+            swing_length=swing_length,
+            internal_swing_length=internal_swing_length,
+            close_break=close_break,
+            account_equity=account_equity,
+            risk_pct=risk_pct,
+            decay_window=decay_window,
+        )
+    finally:
+        conn.close()
+    title = f"SMC Daily Report - {scope}"
+    return HTMLResponse(build_smc_daily_report_html(payload, title=title))
+
+
+@app.post("/api/smc-learning/calibrate")
+def api_smc_learning_calibrate(symbol: Optional[str] = None):
+    from learning.trade_store import load_trades_from_db
+    from learning.attribution import generate_attribution_report
+    from learning.calibration import calibrate_confluence_weights, calculate_kelly_fraction
+    
+    conn = get_db()
+    try:
+        df = load_trades_from_db(conn, symbol=symbol)
+        if df.empty or len(df) < 5:
+            return {
+                "ok": False,
+                "reason": "Insufficient trade data for calibration (need at least 5 trades)",
+                "proposed_weights": {},
+                "kelly_cap_pct": 0.01
+            }
+            
+        report = generate_attribution_report(df)
+        calibration = calibrate_confluence_weights(report)
+        
+        # Calculate dynamic Kelly Cap based on overall win rate and payoff
+        wins_df = df[df["win"] == 1]
+        losses_df = df[df["win"] == 0]
+        win_rate = len(wins_df) / len(df)
+        avg_win_pnl = float(wins_df["pnl"].mean()) if not wins_df.empty else 0.0
+        avg_loss_pnl = float(losses_df["pnl"].mean()) if not losses_df.empty else 0.0
+        
+        kelly_cap = calculate_kelly_fraction(
+            win_rate=win_rate,
+            avg_win_pnl=avg_win_pnl,
+            avg_loss_pnl=avg_loss_pnl,
+            fraction=0.25
+        )
+        
+        from learning.cross_val import purged_train_test_split, estimate_backtest_overfitting
+        train_df, test_df = purged_train_test_split(df)
+        validation = {}
+        if not train_df.empty and not test_df.empty:
+            validation = estimate_backtest_overfitting(
+                train_df["r_multiple"],
+                test_df["r_multiple"]
+            )
+            
+        from learning.feature_importance import calculate_feature_importance
+        importance = calculate_feature_importance(df)
+        
+        return sanitize_float_values({
+            "ok": True,
+            "proposed_weights": calibration["proposed_weights"],
+            "kelly_cap_pct": kelly_cap,
+            "changes": calibration["changes"],
+            "validation": validation,
+            "feature_importance": importance.get("importances", []),
+            "feature_importance_method": importance.get("method", "correlation")
+        })
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to calibrate: {str(e)}")
+    finally:
+        conn.close()
+
+
+@app.get("/api/smc-learning/decay")
+def api_smc_learning_decay(symbol: Optional[str] = None):
+    from learning.trade_store import load_trades_from_db
+    from learning.decay_monitor import detect_edge_decay
+    
+    conn = get_db()
+    try:
+        df = load_trades_from_db(conn, symbol=symbol)
+        decay = detect_edge_decay(df)
+        return sanitize_float_values(decay)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to monitor decay: {str(e)}")
+    finally:
+        conn.close()
+
+
+@app.get("/metrics")
+def api_metrics():
+    """Expose system metrics in Prometheus format (G20)."""
+    from fastapi.responses import PlainTextResponse
+    lines = []
+    
+    def fmt_labels(labels_dict):
+        if not labels_dict:
+            return ""
+        return "{" + ",".join(f'{k}="{v}"' for k, v in labels_dict.items()) + "}"
+
+    conn = get_db()
+    try:
+        # 1. Orders Placed
+        lines.append("# HELP smc_orders_total Total number of SMC crypto orders placed.")
+        lines.append("# TYPE smc_orders_total counter")
+        try:
+            rows = conn.execute("SELECT symbol, side, status, COUNT(*) as cnt FROM crypto_orders GROUP BY symbol, side, status").fetchall()
+            for r in rows:
+                lines.append(f'smc_orders_total{fmt_labels({"symbol": r["symbol"], "side": r["side"], "status": r["status"]})} {r["cnt"]}')
+        except Exception:
+            pass
+
+        # 2. Fills
+        lines.append("# HELP smc_fills_total Total number of completed SMC crypto fills.")
+        lines.append("# TYPE smc_fills_total counter")
+        lines.append("# HELP smc_realized_pnl_usdt Total realized PnL in USDT from fills.")
+        lines.append("# TYPE smc_realized_pnl_usdt gauge")
+        try:
+            rows = conn.execute("SELECT symbol, side, COUNT(*) as cnt, SUM(pnl) as total_pnl FROM crypto_fills GROUP BY symbol, side").fetchall()
+            pnl_by_symbol = {}
+            for r in rows:
+                lines.append(f'smc_fills_total{fmt_labels({"symbol": r["symbol"], "side": r["side"]})} {r["cnt"]}')
+                pnl_by_symbol[r["symbol"]] = pnl_by_symbol.get(r["symbol"], 0.0) + (r["total_pnl"] or 0.0)
+            for sym, val in pnl_by_symbol.items():
+                lines.append(f'smc_realized_pnl_usdt{fmt_labels({"symbol": sym})} {val:.6f}')
+        except Exception:
+            pass
+
+        # 3. Balances & Equity
+        lines.append("# HELP smc_balance_available Available asset balance in the exchange.")
+        lines.append("# TYPE smc_balance_available gauge")
+        lines.append("# HELP smc_balance_locked Locked asset balance in the exchange.")
+        lines.append("# TYPE smc_balance_locked gauge")
+        lines.append("# HELP smc_balance_total Total asset balance in the exchange.")
+        lines.append("# TYPE smc_balance_total gauge")
+        
+        equity = 0.0
+        try:
+            rows = conn.execute("SELECT asset, available, locked, total FROM crypto_balances").fetchall()
+            for r in rows:
+                asset = r["asset"]
+                avail = float(r["available"] or 0.0)
+                lock = float(r["locked"] or 0.0)
+                tot = float(r["total"] or 0.0)
+                lines.append(f'smc_balance_available{fmt_labels({"asset": asset})} {avail:.6f}')
+                lines.append(f'smc_balance_locked{fmt_labels({"asset": asset})} {lock:.6f}')
+                lines.append(f'smc_balance_total{fmt_labels({"asset": asset})} {tot:.6f}')
+                
+                if asset == "USDT":
+                    equity += tot
+                else:
+                    price_row = conn.execute(
+                        "SELECT price FROM price_cache WHERE symbol = ? OR symbol = ?",
+                        (f"{asset}-USDT", asset)
+                    ).fetchone()
+                    price = float(price_row["price"]) if (price_row and price_row["price"] is not None) else 0.0
+                    if price <= 0.0:
+                        fb = {"BTC": 68000.0, "ETH": 3500.0, "SOL": 150.0, "BNB": 600.0, "XRP": 0.6}
+                        price = fb.get(asset.upper(), 1.0)
+                    equity += tot * price
+        except Exception:
+            pass
+            
+        lines.append("# HELP smc_account_equity_usdt Total dynamic account equity valued in USDT.")
+        lines.append("# TYPE smc_account_equity_usdt gauge")
+        lines.append(f"smc_account_equity_usdt {equity:.6f}")
+
+        # 4. Active Positions
+        lines.append("# HELP smc_position_shares Active position shares/contracts.")
+        lines.append("# TYPE smc_position_shares gauge")
+        lines.append("# HELP smc_position_cost_price Active position average cost price.")
+        lines.append("# TYPE smc_position_cost_price gauge")
+        try:
+            rows = conn.execute("SELECT symbol, shares, cost_price FROM positions").fetchall()
+            for r in rows:
+                sym = r["symbol"]
+                shares = float(r["shares"] or 0.0)
+                cost = float(r["cost_price"] or 0.0)
+                lines.append(f'smc_position_shares{fmt_labels({"symbol": sym})} {shares:.6f}')
+                lines.append(f'smc_position_cost_price{fmt_labels({"symbol": sym})} {cost:.6f}')
+        except Exception:
+            pass
+
+        # 5. Baseline expectations & win rate
+        lines.append("# HELP smc_strategy_expected_r Latest expectancy R-multiple from ML training.")
+        lines.append("# TYPE smc_strategy_expected_r gauge")
+        lines.append("# HELP smc_strategy_win_rate Latest win rate from ML training.")
+        lines.append("# TYPE smc_strategy_win_rate gauge")
+        try:
+            rows = conn.execute(
+                "SELECT symbol, expected_R, win_rate FROM smc_baseline_snapshots WHERE id IN (SELECT MAX(id) FROM smc_baseline_snapshots GROUP BY symbol)"
+            ).fetchall()
+            for r in rows:
+                lines.append(f'smc_strategy_expected_r{fmt_labels({"symbol": r["symbol"]})} {r["expected_R"]:.4f}')
+                lines.append(f'smc_strategy_win_rate{fmt_labels({"symbol": r["symbol"]})} {r["win_rate"]:.4f}')
+        except Exception:
+            pass
+
+        # 6. Confluence Scores
+        lines.append("# HELP smc_latest_signal_confluence_score Latest confluence score recorded.")
+        lines.append("# TYPE smc_latest_signal_confluence_score gauge")
+        try:
+            rows = conn.execute(
+                "SELECT symbol, confluence_score FROM smc_trade_journal WHERE id IN (SELECT MAX(id) FROM smc_trade_journal GROUP BY symbol)"
+            ).fetchall()
+            for r in rows:
+                lines.append(f'smc_latest_signal_confluence_score{fmt_labels({"symbol": r["symbol"]})} {r["confluence_score"]}')
+        except Exception:
+            pass
+
+    finally:
+        conn.close()
+        
+    return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
 
 
 @app.post("/api/research/backfill/{symbol}")
@@ -3510,7 +5696,7 @@ def api_add_position(p: PositionCreate):
     # 新增持倉的部分視為買入交易記錄
     try:
         from datetime import datetime
-        created_at = datetime.utcnow().isoformat() + "Z"
+        created_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         fee, tax = _estimate_trade_fees("buy", p.shares, p.cost_price, p.currency)
         conn.execute(
             """INSERT INTO trades
@@ -3819,6 +6005,483 @@ class TradeUpdate(BaseModel):
     notes: Optional[str] = None
 
 
+class SMCJournalCreate(BaseModel):
+    symbol: str
+    name: Optional[str] = ""
+    market: Optional[str] = None
+    environment: str = "paper"   # paper | live
+    status: str = "planned"      # planned | open | closed | cancelled
+    direction: str               # long | short
+    timeframe: Optional[str] = None
+    model: Optional[str] = None
+    entry_time: Optional[str] = None
+    exit_time: Optional[str] = None
+    entry_price: Optional[float] = None
+    exit_price: Optional[float] = None
+    stop_price: Optional[float] = None
+    tp1_price: Optional[float] = None
+    qty: Optional[float] = None
+    pnl: Optional[float] = None
+    r_multiple: Optional[float] = None
+    confluence_score: Optional[float] = None
+    emotion: Optional[str] = ""
+    rationale: Optional[str] = ""
+    notes: Optional[str] = ""
+    screenshots: Optional[list[str]] = None
+    tags: Optional[list[str]] = None
+    feature_vector: Optional[dict] = None
+    dol_target: Optional[dict] = None
+
+
+class SMCJournalUpdate(BaseModel):
+    name: Optional[str] = None
+    market: Optional[str] = None
+    environment: Optional[str] = None
+    status: Optional[str] = None
+    direction: Optional[str] = None
+    timeframe: Optional[str] = None
+    model: Optional[str] = None
+    entry_time: Optional[str] = None
+    exit_time: Optional[str] = None
+    entry_price: Optional[float] = None
+    exit_price: Optional[float] = None
+    stop_price: Optional[float] = None
+    tp1_price: Optional[float] = None
+    qty: Optional[float] = None
+    pnl: Optional[float] = None
+    r_multiple: Optional[float] = None
+    confluence_score: Optional[float] = None
+    emotion: Optional[str] = None
+    rationale: Optional[str] = None
+    notes: Optional[str] = None
+    screenshots: Optional[list[str]] = None
+    tags: Optional[list[str]] = None
+    feature_vector: Optional[dict] = None
+    dol_target: Optional[dict] = None
+
+
+class PaperAcceptanceGenerateRequest(BaseModel):
+    symbol: Optional[str] = None
+    strategy: Optional[dict] = None
+    persist: bool = True
+
+
+class PaperAcceptanceWorkspaceUpdate(BaseModel):
+    symbol: str
+    stage: str = "paper"
+    strategy: Optional[dict] = None
+    metrics: Optional[dict] = None
+    prohibitions: Optional[dict] = None
+
+
+class PaperAcceptanceCheckUpdate(BaseModel):
+    symbol: str
+    gate_id: str
+    check_key: str
+    value: Optional[bool] = None
+    note: Optional[str] = ""
+    stage: str = "paper"
+    source: str = "manual"
+
+
+class PaperAcceptanceEventCreate(BaseModel):
+    event_type: str
+    symbol: Optional[str] = None
+    severity: str = "info"
+    status: str = "open"
+    detail: Optional[dict] = None
+    run_key: Optional[str] = None
+
+
+class PaperAcceptanceRuntimeMetricCreate(BaseModel):
+    symbol: str
+    metric_name: str
+    value: Optional[float] = None
+    severity: str = "info"
+    detail: Optional[dict] = None
+    stage: str = "paper"
+    recorded_at: Optional[str] = None
+
+
+class PaperAcceptanceReconciliationCreate(BaseModel):
+    symbol: str
+    status: str = "ok"
+    severity: str = "info"
+    order_diff_count: int = 0
+    position_diff_count: int = 0
+    balance_diff_count: int = 0
+    trade_diff_count: int = 0
+    auto_suspend_recommended: bool = False
+    restoration_result: Optional[str] = None
+    detail: Optional[dict] = None
+    stage: str = "paper"
+    created_at: Optional[str] = None
+
+
+class PaperAcceptanceOrderAuditCreate(BaseModel):
+    symbol: str
+    side: str
+    order_type: str
+    state: str
+    requested_qty: float
+    filled_qty: float = 0.0
+    unfilled_qty: float = 0.0
+    signal_price: Optional[float] = None
+    limit_price: Optional[float] = None
+    avg_price: Optional[float] = None
+    notional: Optional[float] = None
+    fee: Optional[float] = None
+    slippage_bps: Optional[float] = None
+    market_impact_bps: Optional[float] = None
+    execution_latency_ms: Optional[float] = None
+    client_order_id: Optional[str] = None
+    exchange_order_id: Optional[str] = None
+    strategy_version: str = ""
+    parameter_version: str = ""
+    signal_source: str = ""
+    submitted_at: Optional[str] = None
+    ack_at: Optional[str] = None
+    fill_at: Optional[str] = None
+    cancel_at: Optional[str] = None
+    reject_reason: str = ""
+    detail: Optional[dict] = None
+    stage: str = "paper"
+    created_at: Optional[str] = None
+
+
+class PaperAcceptanceAlertDeliveryCreate(BaseModel):
+    symbol: str
+    event_type: str
+    severity: str = "info"
+    channel: str = "app"
+    delivered: bool = True
+    acknowledged: bool = False
+    latency_ms: Optional[float] = None
+    payload_complete: bool = True
+    detail: Optional[dict] = None
+    stage: str = "paper"
+    created_at: Optional[str] = None
+
+
+class PaperAcceptanceVirtualAccountSnapshotCreate(BaseModel):
+    symbol: str
+    account_currency: str = "USD"
+    equity: Optional[float] = None
+    available_balance: Optional[float] = None
+    frozen_balance: Optional[float] = None
+    margin_used: Optional[float] = None
+    unrealized_pnl: Optional[float] = None
+    realized_pnl: Optional[float] = None
+    open_position_count: int = 0
+    open_order_count: int = 0
+    detail: Optional[dict] = None
+    stage: str = "paper"
+    created_at: Optional[str] = None
+
+
+class PaperAcceptanceStabilitySessionCreate(BaseModel):
+    symbol: str
+    session_name: str = ""
+    started_at: Optional[str] = None
+    ended_at: Optional[str] = None
+    runtime_hours: Optional[float] = None
+    restart_count: int = 0
+    reconnect_count: int = 0
+    max_memory_pct: Optional[float] = None
+    max_cpu_pct: Optional[float] = None
+    max_api_latency_ms: Optional[float] = None
+    result: str = "pass"
+    detail: Optional[dict] = None
+    stage: str = "paper"
+    created_at: Optional[str] = None
+
+
+class PaperAcceptanceScenarioRunRequest(BaseModel):
+    symbol: str
+    scenario_id: str
+    stage: str = "paper"
+
+
+class PaperAcceptanceReviewUpdate(BaseModel):
+    symbol: str
+    stage: str = "paper"
+    reviewer: str = ""
+    review_status: str = "pending"
+    fixed_in_version: str = ""
+    retest_required: bool = False
+    can_promote_to_live: bool = False
+    note: str = ""
+    run_key: Optional[str] = None
+
+
+class PaperAcceptanceCapitalStageCreate(BaseModel):
+    symbol: str
+    stage_name: str
+    capital_ratio: Optional[float] = None
+    capital_range_label: str = ""
+    trade_count: int = 0
+    observation_days: int = 0
+    slippage_bps: Optional[float] = None
+    fill_rate: Optional[float] = None
+    drawdown: Optional[float] = None
+    note: str = ""
+    stage: str = "paper"
+
+
+class PaperAcceptanceDeviationSnapshotCreate(BaseModel):
+    symbol: str
+    baseline_source: str
+    comparison_source: str
+    win_rate_delta: Optional[float] = None
+    fill_rate_delta: Optional[float] = None
+    slippage_delta_bps: Optional[float] = None
+    drawdown_delta: Optional[float] = None
+    holding_time_delta_minutes: Optional[float] = None
+    trade_frequency_delta: Optional[float] = None
+    deviation_score: Optional[float] = None
+    detail: Optional[dict] = None
+    stage: str = "paper"
+
+
+class PaperAcceptanceShadowParityCreate(BaseModel):
+    symbol: str
+    runtime_stage: str = "shadow"
+    market_timestamp: Optional[str] = None
+    signal_timestamp: Optional[str] = None
+    risk_timestamp: Optional[str] = None
+    order_intent_timestamp: Optional[str] = None
+    adapter_timestamp: Optional[str] = None
+    adapter_name: str = ""
+    side: str = ""
+    order_type: str = ""
+    requested_qty: Optional[float] = None
+    signal_price: Optional[float] = None
+    expected_price: Optional[float] = None
+    execution_latency_ms: Optional[float] = None
+    market_data_source_shared: bool = False
+    signal_process_shared: bool = False
+    risk_module_shared: bool = False
+    order_generation_shared: bool = False
+    logging_alerting_shared: bool = False
+    no_exchange_submission: bool = True
+    order_book_snapshot_recorded: bool = False
+    likely_execution_price_recorded: bool = False
+    post_order_price_behavior_recorded: bool = False
+    parity_score: Optional[float] = None
+    detail: Optional[dict] = None
+    stage: str = "paper"
+
+
+class PaperAcceptanceGovernanceEventCreate(BaseModel):
+    symbol: str
+    change_scope: str = "parameter"
+    change_class: str = "research"
+    version_tag: str = ""
+    approved_by: str = ""
+    requires_restart_stats: bool = False
+    stats_restarted: bool = False
+    freeze_window_started_at: Optional[str] = None
+    freeze_window_ended_at: Optional[str] = None
+    event_timestamp: Optional[str] = None
+    reason: str = ""
+    detail: Optional[dict] = None
+    stage: str = "paper"
+
+
+class PaperAcceptanceThresholdProfileCreate(BaseModel):
+    symbol: str
+    strategy_type: str = "intraday"
+    profile_name: str = ""
+    status: str = "draft"
+    thresholds: Optional[dict] = None
+    source_summary: Optional[dict] = None
+    approved_by: str = ""
+    version_tag: str = ""
+    note: str = ""
+    stage: str = "paper"
+
+
+class PaperAcceptancePromotionDecisionCreate(BaseModel):
+    symbol: str
+    decision: str = "conditional"
+    from_stage_name: str = ""
+    target_stage_name: str = ""
+    approved_by: str = ""
+    review_status: str = ""
+    threshold_profile_version_tag: str = ""
+    blocker_snapshot: Optional[list] = None
+    threshold_snapshot: Optional[dict] = None
+    rationale: Optional[list[str]] = None
+    required_actions: Optional[list[str]] = None
+    note: str = ""
+    stage: str = "paper"
+
+
+class PaperAcceptanceVenueProfileCreate(BaseModel):
+    symbol: str
+    venue_name: str
+    broker_name: str = ""
+    market_type: str = "spot"
+    status: str = "draft"
+    maker_fee_bps: Optional[float] = None
+    taker_fee_bps: Optional[float] = None
+    transaction_tax_bps: Optional[float] = None
+    min_notional: Optional[float] = None
+    tick_size: Optional[float] = None
+    lot_size: Optional[float] = None
+    quantity_precision: Optional[int] = None
+    price_precision: Optional[int] = None
+    rate_limit_per_minute: Optional[int] = None
+    rate_limit_burst: Optional[int] = None
+    reject_taxonomy: Optional[dict] = None
+    source_summary: Optional[dict] = None
+    approved_by: str = ""
+    version_tag: str = ""
+    note: str = ""
+    stage: str = "paper"
+
+
+def _json_dumps_compact(value, fallback):
+    if value is None:
+        value = fallback
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _json_loads_safe(value, fallback):
+    if not value:
+        return fallback
+    try:
+        return json.loads(value)
+    except Exception:
+        return fallback
+
+
+def _calc_journal_outcome(direction: str, entry_price, exit_price, qty, stop_price):
+    if entry_price in (None, 0) or exit_price is None or qty in (None, 0):
+        return None, None
+    direction = (direction or "").lower()
+    if direction == "short":
+        pnl = (float(entry_price) - float(exit_price)) * float(qty)
+        risk_per_unit = float(stop_price - entry_price) if stop_price is not None else None
+    else:
+        pnl = (float(exit_price) - float(entry_price)) * float(qty)
+        risk_per_unit = float(entry_price - stop_price) if stop_price is not None else None
+    r_multiple = None
+    if risk_per_unit not in (None, 0):
+        total_risk = abs(risk_per_unit) * float(qty)
+        if total_risk > 0:
+            r_multiple = pnl / total_risk
+    return round(pnl, 6), (round(r_multiple, 6) if r_multiple is not None else None)
+
+
+def _normalize_smc_journal_payload(payload: dict, existing: Optional[dict] = None) -> dict:
+    existing = existing or {}
+    out = dict(existing)
+    out.update(payload)
+    out["symbol"] = (out.get("symbol") or existing.get("symbol") or "").strip().upper()
+    out["name"] = out.get("name") or existing.get("name") or ""
+    out["market"] = out.get("market") or existing.get("market")
+    out["environment"] = (out.get("environment") or existing.get("environment") or "paper").lower()
+    out["status"] = (out.get("status") or existing.get("status") or "planned").lower()
+    out["direction"] = (out.get("direction") or existing.get("direction") or "").lower()
+    out["timeframe"] = out.get("timeframe") or existing.get("timeframe")
+    out["model"] = out.get("model") or existing.get("model")
+    out["entry_time"] = out.get("entry_time") or existing.get("entry_time")
+    out["exit_time"] = out.get("exit_time") or existing.get("exit_time")
+    for field in ("entry_price", "exit_price", "stop_price", "tp1_price", "qty", "pnl", "r_multiple", "confluence_score"):
+        out[field] = _safe_float(out.get(field))
+    out["emotion"] = out.get("emotion") or existing.get("emotion") or ""
+    out["rationale"] = out.get("rationale") or existing.get("rationale") or ""
+    out["notes"] = out.get("notes") or existing.get("notes") or ""
+    out["screenshots"] = list(out.get("screenshots") or existing.get("screenshots") or [])
+    out["tags"] = list(out.get("tags") or existing.get("tags") or [])
+    out["feature_vector"] = dict(out.get("feature_vector") or existing.get("feature_vector") or {})
+    out["dol_target"] = dict(out.get("dol_target") or existing.get("dol_target") or {})
+
+    if out["environment"] not in ("paper", "live"):
+        raise HTTPException(400, "environment must be 'paper' or 'live'")
+    if out["status"] not in ("planned", "open", "closed", "cancelled"):
+        raise HTTPException(400, "status must be one of planned/open/closed/cancelled")
+    if out["direction"] not in ("long", "short"):
+        raise HTTPException(400, "direction must be 'long' or 'short'")
+
+    auto_pnl, auto_r = _calc_journal_outcome(
+        out["direction"], out.get("entry_price"), out.get("exit_price"), out.get("qty"), out.get("stop_price")
+    )
+    if out.get("pnl") is None:
+        out["pnl"] = auto_pnl
+    if out.get("r_multiple") is None:
+        out["r_multiple"] = auto_r
+    return out
+
+
+def _journal_row_to_dict(row) -> dict:
+    data = dict(row)
+    for field, fallback in (
+        ("screenshots", []),
+        ("tags", []),
+        ("feature_vector", {}),
+        ("dol_target", {}),
+    ):
+        data[field] = _json_loads_safe(data.get(field), fallback)
+    return sanitize_float_values(data)
+
+
+def _smc_journal_summary(rows: list[dict]) -> dict:
+    closed = [row for row in rows if row.get("status") == "closed"]
+    wins = 0
+    pnl_values = []
+    r_values = []
+    by_emotion = {}
+    by_model = {}
+    by_environment = {}
+    for row in rows:
+        env = row.get("environment") or "unknown"
+        by_environment[env] = by_environment.get(env, 0) + 1
+        if row.get("emotion"):
+            by_emotion[row["emotion"]] = by_emotion.get(row["emotion"], 0) + 1
+    for row in closed:
+        pnl = row.get("pnl")
+        r_multiple = row.get("r_multiple")
+        if pnl is not None:
+            pnl_values.append(float(pnl))
+            if float(pnl) > 0:
+                wins += 1
+        elif r_multiple is not None and float(r_multiple) > 0:
+            wins += 1
+        if r_multiple is not None:
+            r_values.append(float(r_multiple))
+        model = row.get("model") or "unknown"
+        bucket = by_model.setdefault(model, {"count": 0, "wins": 0, "r_total": 0.0})
+        bucket["count"] += 1
+        if (pnl is not None and float(pnl) > 0) or (r_multiple is not None and float(r_multiple) > 0):
+            bucket["wins"] += 1
+        bucket["r_total"] += float(r_multiple or 0)
+    top_models = []
+    for model, bucket in by_model.items():
+        count = bucket["count"] or 1
+        top_models.append({
+            "model": model,
+            "count": bucket["count"],
+            "win_rate": round(bucket["wins"] / count, 4),
+            "expectancy_r": round(bucket["r_total"] / count, 4),
+        })
+    top_models.sort(key=lambda item: (item["expectancy_r"], item["count"]), reverse=True)
+    return sanitize_float_values({
+        "total_entries": len(rows),
+        "closed_entries": len(closed),
+        "open_entries": sum(1 for row in rows if row.get("status") == "open"),
+        "planned_entries": sum(1 for row in rows if row.get("status") == "planned"),
+        "cancelled_entries": sum(1 for row in rows if row.get("status") == "cancelled"),
+        "win_rate": round(wins / len(closed), 4) if closed else None,
+        "avg_pnl": round(sum(pnl_values) / len(pnl_values), 4) if pnl_values else None,
+        "avg_r": round(sum(r_values) / len(r_values), 4) if r_values else None,
+        "emotion_breakdown": by_emotion,
+        "environment_breakdown": by_environment,
+        "top_models": top_models[:10],
+    })
+
+
 @app.get("/api/trades")
 def api_get_trades(
     symbol: Optional[str] = None,
@@ -3868,7 +6531,7 @@ def api_add_trade(t: TradeCreate):
     fee = fee or 0.0
     tax = tax or 0.0
 
-    created_at = datetime.utcnow().isoformat() + "Z"
+    created_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     conn = get_db()
 
     # 以持股頁面中的成本價格為準：若賣出時交易紀錄無足夠的買入額度，自動以持倉成本補登買入明細
@@ -3993,6 +6656,184 @@ def api_trades_timeline(symbol: str):
     fifo = _compute_fifo_pnl(symbol, conn)
     conn.close()
     return sanitize_float_values({"symbol": symbol, "trades": rows, "fifo_summary": fifo})
+
+
+@app.get("/api/smc-journal/summary")
+def api_smc_journal_summary(
+    symbol: Optional[str] = None,
+    environment: Optional[str] = None,
+    limit: int = 500,
+):
+    conn = get_db()
+    query = "SELECT * FROM smc_trade_journal WHERE 1=1"
+    params: list = []
+    if symbol:
+        query += " AND symbol = ?"
+        params.append(symbol.upper())
+    if environment:
+        query += " AND environment = ?"
+        params.append(environment.lower())
+    query += " ORDER BY COALESCE(entry_time, created_at) DESC, id DESC LIMIT ?"
+    params.append(limit)
+    rows = [_journal_row_to_dict(r) for r in conn.execute(query, params).fetchall()]
+    conn.close()
+    summary = _smc_journal_summary(rows)
+    return {"rows": rows, "summary": summary}
+
+
+@app.get("/api/smc-journal")
+def api_get_smc_journal(
+    symbol: Optional[str] = None,
+    status: Optional[str] = None,
+    environment: Optional[str] = None,
+    limit: int = 200,
+):
+    conn = get_db()
+    query = "SELECT * FROM smc_trade_journal WHERE 1=1"
+    params: list = []
+    if symbol:
+        query += " AND symbol = ?"
+        params.append(symbol.upper())
+    if status:
+        query += " AND status = ?"
+        params.append(status.lower())
+    if environment:
+        query += " AND environment = ?"
+        params.append(environment.lower())
+    query += " ORDER BY COALESCE(entry_time, created_at) DESC, id DESC LIMIT ?"
+    params.append(limit)
+    rows = [_journal_row_to_dict(r) for r in conn.execute(query, params).fetchall()]
+    conn.close()
+    return {"entries": rows, "count": len(rows)}
+
+
+@app.post("/api/smc-journal")
+def api_add_smc_journal(entry: SMCJournalCreate):
+    payload = _normalize_smc_journal_payload(entry.model_dump())
+    created_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    updated_at = created_at
+    journal_key = f"{payload['symbol']}-{uuid4().hex[:12]}"
+    conn = get_db()
+    conn.execute(
+        """INSERT INTO smc_trade_journal
+           (journal_key, symbol, name, market, environment, status, direction, timeframe, model,
+            entry_time, exit_time, entry_price, exit_price, stop_price, tp1_price, qty, pnl,
+            r_multiple, confluence_score, emotion, rationale, notes, screenshots, tags,
+            feature_vector, dol_target, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            journal_key,
+            payload["symbol"],
+            payload["name"],
+            payload.get("market"),
+            payload["environment"],
+            payload["status"],
+            payload["direction"],
+            payload.get("timeframe"),
+            payload.get("model"),
+            payload.get("entry_time"),
+            payload.get("exit_time"),
+            payload.get("entry_price"),
+            payload.get("exit_price"),
+            payload.get("stop_price"),
+            payload.get("tp1_price"),
+            payload.get("qty"),
+            payload.get("pnl"),
+            payload.get("r_multiple"),
+            payload.get("confluence_score"),
+            payload.get("emotion"),
+            payload.get("rationale"),
+            payload.get("notes"),
+            _json_dumps_compact(payload.get("screenshots"), []),
+            _json_dumps_compact(payload.get("tags"), []),
+            _json_dumps_compact(payload.get("feature_vector"), {}),
+            _json_dumps_compact(payload.get("dol_target"), {}),
+            created_at,
+            updated_at,
+        ),
+    )
+    conn.commit()
+    row = conn.execute("SELECT * FROM smc_trade_journal WHERE journal_key=?", (journal_key,)).fetchone()
+    vault = _get_vault()
+    if vault and row:
+        _obsidian_write_smc_journal_snapshot(vault, conn)
+        _obsidian_post_write_sync(vault, kinds=("smc_journal",))
+    conn.close()
+    return {"ok": True, "journal_key": journal_key}
+
+
+@app.put("/api/smc-journal/{journal_key}")
+def api_update_smc_journal(journal_key: str, entry: SMCJournalUpdate):
+    conn = get_db()
+    existing = conn.execute("SELECT * FROM smc_trade_journal WHERE journal_key=?", (journal_key,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(404, "SMC journal entry not found")
+    existing_dict = _journal_row_to_dict(existing)
+    payload = _normalize_smc_journal_payload(entry.model_dump(exclude_unset=True), existing=existing_dict)
+    updated_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    conn.execute(
+        """UPDATE smc_trade_journal
+           SET symbol=?, name=?, market=?, environment=?, status=?, direction=?, timeframe=?, model=?,
+               entry_time=?, exit_time=?, entry_price=?, exit_price=?, stop_price=?, tp1_price=?, qty=?,
+               pnl=?, r_multiple=?, confluence_score=?, emotion=?, rationale=?, notes=?, screenshots=?,
+               tags=?, feature_vector=?, dol_target=?, updated_at=?
+           WHERE journal_key=?""",
+        (
+            payload["symbol"],
+            payload["name"],
+            payload.get("market"),
+            payload["environment"],
+            payload["status"],
+            payload["direction"],
+            payload.get("timeframe"),
+            payload.get("model"),
+            payload.get("entry_time"),
+            payload.get("exit_time"),
+            payload.get("entry_price"),
+            payload.get("exit_price"),
+            payload.get("stop_price"),
+            payload.get("tp1_price"),
+            payload.get("qty"),
+            payload.get("pnl"),
+            payload.get("r_multiple"),
+            payload.get("confluence_score"),
+            payload.get("emotion"),
+            payload.get("rationale"),
+            payload.get("notes"),
+            _json_dumps_compact(payload.get("screenshots"), []),
+            _json_dumps_compact(payload.get("tags"), []),
+            _json_dumps_compact(payload.get("feature_vector"), {}),
+            _json_dumps_compact(payload.get("dol_target"), {}),
+            updated_at,
+            journal_key,
+        ),
+    )
+    conn.commit()
+    row = conn.execute("SELECT * FROM smc_trade_journal WHERE journal_key=?", (journal_key,)).fetchone()
+    vault = _get_vault()
+    if vault and row:
+        _obsidian_write_smc_journal_snapshot(vault, conn)
+        _obsidian_post_write_sync(vault, kinds=("smc_journal",))
+    conn.close()
+    return {"ok": True}
+
+
+@app.delete("/api/smc-journal/{journal_key}")
+def api_delete_smc_journal(journal_key: str):
+    conn = get_db()
+    row = conn.execute("SELECT * FROM smc_trade_journal WHERE journal_key=?", (journal_key,)).fetchone()
+    conn.execute("DELETE FROM smc_trade_journal WHERE journal_key=?", (journal_key,))
+    conn.commit()
+    vault = _get_vault()
+    if vault and row:
+        _obsidian_delete_smc_journal(vault, _journal_row_to_dict(row))
+        _obsidian_write_smc_journal_snapshot(vault, conn)
+        _obsidian_post_write_sync(vault, kinds=("smc_journal",))
+    conn.close()
+    return {"ok": True}
+
+
 
 
 # ─────────────── 警報歷史篩選 ───────────────
@@ -4495,6 +7336,146 @@ def _build_technical_matrix_text(symbol: str, matrix: Optional[dict] = None) -> 
     return "\n".join(lines)
 
 
+def _load_latest_smc_backtest_run(symbol: str) -> Optional[dict]:
+    conn = get_db()
+    try:
+        row = conn.execute(
+            """SELECT symbol, market, period, source, total_trades, win_rate,
+                      profit_factor, expectancy_r, max_drawdown, ending_equity, created_at
+               FROM smc_backtest_runs
+               WHERE symbol=?
+               ORDER BY created_at DESC, id DESC
+               LIMIT 1""",
+            (symbol,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return dict(row) if row else None
+
+
+def _build_smc_snapshot_payload(symbol: str, analysis: Optional[dict] = None) -> dict:
+    """Return a structured SMC snapshot for storage and note rendering."""
+    if analysis is None:
+        try:
+            h, _source = fetch_history(symbol, period="6mo")
+            if h is None or len(h) == 0:
+                return {"available": False, "error": "無價格歷史"}
+            analysis = build_smc_analysis(
+                h,
+                symbol=symbol,
+                timeframe="6mo",
+                cluster_weight_table=load_runtime_cluster_weight_table(LedgerPaths.training_ledger()),
+                cluster_key_hint=("runtime", symbol, "6mo", None),
+            )
+        except Exception:
+            return {"available": False, "error": "資料不足或抓取失敗"}
+    if not analysis or analysis.get("error"):
+        return {"available": False, "error": "資料不足或抓取失敗"}
+
+    summary = analysis.get("summary") or {}
+    concepts = analysis.get("concepts") or {}
+    signal = ((analysis.get("signals") or [None])[0]) or {}
+    top_down = analysis.get("top_down") or {}
+    counts = {
+        "BOS": len([x for x in (concepts.get("structure") or []) if x.get("type") == "BOS"]),
+        "CHoCH": len([x for x in (concepts.get("structure") or []) if x.get("type") == "CHOCH"]),
+        "OB": len(concepts.get("order_blocks") or []),
+        "FVG": len(concepts.get("fvgs") or []),
+        "Liquidity": len(concepts.get("liquidity") or []),
+    }
+    payload = {
+        "available": True,
+        "symbol": symbol,
+        "bias": summary.get("bias"),
+        "confluence_score": summary.get("confluence_score"),
+        "entry_threshold": summary.get("entry_threshold"),
+        "premium_discount": summary.get("premium_discount"),
+        "session": summary.get("session"),
+        "counts": counts,
+    }
+    if signal:
+        dol = signal.get("dol_target") or {}
+        payload["signal"] = {
+            "model": signal.get("model"),
+            "direction": signal.get("direction"),
+            "entry": signal.get("entry"),
+            "stop": signal.get("stop"),
+            "tp1": signal.get("tp1"),
+            "rr": signal.get("rr"),
+            "status": "qualified" if signal.get("qualified") else "watch",
+            "dol_target": dol if dol else None,
+            "active_factors": [f.get("id") for f in signal.get("factors", []) if f.get("active")],
+        }
+    if top_down:
+        payload["top_down"] = {
+            "htf_bias": top_down.get("htf_bias"),
+            "mtf_bias": top_down.get("mtf_bias"),
+            "ltf_bias": top_down.get("ltf_bias"),
+            "aligned": top_down.get("aligned"),
+        }
+
+    latest_run = _load_latest_smc_backtest_run(symbol)
+    if latest_run:
+        payload["backtest"] = {
+            "period": latest_run.get("period"),
+            "total_trades": latest_run.get("total_trades"),
+            "win_rate": latest_run.get("win_rate"),
+            "profit_factor": latest_run.get("profit_factor"),
+            "expectancy_r": latest_run.get("expectancy_r"),
+            "max_drawdown": latest_run.get("max_drawdown"),
+            "ending_equity": latest_run.get("ending_equity"),
+            "created_at": latest_run.get("created_at"),
+        }
+    return sanitize_float_values(payload)
+
+
+def _build_smc_text(symbol: str, analysis: Optional[dict] = None) -> str:
+    """Condense SMC structure + latest backtest evidence for LLM context."""
+    snapshot = _build_smc_snapshot_payload(symbol, analysis=analysis)
+    if not snapshot.get("available"):
+        if snapshot.get("error") == "無價格歷史":
+            return "SMC 結構：暫時無法計算（無價格歷史）。"
+        return "SMC 結構：暫時無法計算（資料不足或抓取失敗）。"
+
+    lines = ["【SMC 結構與回測】"]
+    lines.append(
+        f"當前偏向：{snapshot.get('bias')}，分數 {snapshot.get('confluence_score')}/{snapshot.get('entry_threshold')}，"
+        f"PD 區 {snapshot.get('premium_discount')}，時段 {snapshot.get('session')}"
+    )
+    counts = snapshot.get("counts") or {}
+    lines.append("結構計數：" + "，".join(f"{k} {v}" for k, v in counts.items()))
+    signal = snapshot.get("signal") or {}
+    if signal:
+        dol = signal.get("dol_target") or {}
+        lines.append(
+            f"當前訊號：{signal.get('model')} / {signal.get('direction')}，Entry {signal.get('entry')}，"
+            f"SL {signal.get('stop')}，TP {signal.get('tp1')}，RR {signal.get('rr')}，"
+            f"狀態 {signal.get('status')}"
+        )
+        if dol:
+            lines.append(f"DOL 目標：{dol.get('type')} {dol.get('level')}（來源 {dol.get('source')}）")
+        active_factors = signal.get("active_factors") or []
+        if active_factors:
+            lines.append("觸發因子：" + "、".join(active_factors))
+    top_down = snapshot.get("top_down") or {}
+    if top_down:
+        lines.append(
+            f"多時框對齊：HTF {top_down.get('htf_bias')} / MTF {top_down.get('mtf_bias')} / "
+            f"LTF {top_down.get('ltf_bias')}，aligned={top_down.get('aligned')}"
+        )
+
+    latest_run = snapshot.get("backtest") or {}
+    if latest_run:
+        lines.append(
+            f"最近回測：{latest_run.get('period')}，Trades {latest_run.get('total_trades')}，"
+            f"WinRate {latest_run.get('win_rate')}，PF {latest_run.get('profit_factor')}，"
+            f"Expectancy {latest_run.get('expectancy_r')}，MDD {latest_run.get('max_drawdown')}"
+        )
+    else:
+        lines.append("最近回測：尚無落庫樣本。")
+    return "\n".join(lines)
+
+
 # ─────────────── 財報 / 17D 落地（SQL + Obsidian） ───────────────
 
 def _store_fundamentals_snapshot(symbol: str, data: dict, conn=None) -> None:
@@ -4861,6 +7842,24 @@ def _build_context(symbol: str) -> dict:
     parts.append("")
     parts.append(_build_technical_matrix_text(symbol, matrix=matrix))
 
+    # SMC 結構 + 回測摘要（供 AI 與 17D / 基本面交叉比對）
+    try:
+        smc_h, _smc_source = fetch_history(symbol, period="6mo")
+        smc_analysis = (
+            build_smc_analysis(
+                smc_h,
+                symbol=symbol,
+                timeframe="6mo",
+                cluster_weight_table=load_runtime_cluster_weight_table(LedgerPaths.training_ledger()),
+                cluster_key_hint=("runtime", symbol, "6mo", None),
+            )
+            if smc_h is not None and len(smc_h) else None
+        )
+    except Exception:
+        smc_analysis = None
+    parts.append("")
+    parts.append(_build_smc_text(symbol, analysis=smc_analysis))
+
     # 若該股 17D 歷史不足，先回填過去半年（每週取樣）讓 AI 立刻有趨勢可看
     try:
         existing_cnt = 0
@@ -4926,6 +7925,159 @@ def _extract_tradingagents_sections(final_state) -> dict:
             out[key] = str(value)[:2500]
     return out
 
+
+def _augment_sections_with_smc(symbol: str, sections: Optional[dict] = None) -> dict:
+    out = dict(sections or {})
+    if out.get("smc_report"):
+        return out
+    out["smc_report"] = _build_smc_text(symbol)
+    return out
+
+
+def _prepare_analysis_sections(symbol: str, sections: Optional[dict] = None) -> dict:
+    out = _augment_sections_with_smc(symbol, sections)
+    if "smc" not in out:
+        out["smc"] = _build_smc_snapshot_payload(symbol)
+    return out
+
+
+def _extract_decision_summary(text: str) -> str:
+    for line in (text or "").split("\n"):
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and not stripped.startswith("*"):
+            return stripped[:200]
+    return ""
+
+
+def _extract_trade_levels_from_text(text: str) -> dict:
+    import re as _re
+
+    prices = {}
+    clean = (text or "").replace("**", "")
+    m = _re.search(r'進場.*?(\d+(?:\.\d+)?)\s*[~～\-至到]+\s*(\d+(?:\.\d+)?)', clean)
+    if m:
+        prices["entry"] = float(m.group(1))
+        prices["add"] = float(m.group(2))
+    else:
+        m = _re.search(r'(?:進場|買入|回測)\D{0,30}?(\d+(?:\.\d+)?)', clean)
+        if m:
+            prices["entry"] = float(m.group(1))
+
+    m = _re.search(r'停損\D{0,20}?(\d+(?:\.\d+)?)', clean)
+    if m:
+        prices["stop"] = float(m.group(1))
+
+    m = _re.search(r'停利\D{0,20}?(\d+(?:\.\d+)?)', clean)
+    if m:
+        prices["profit"] = float(m.group(1))
+
+    return prices
+
+
+def _store_analysis_result(
+    symbol: str,
+    mode: str,
+    provider: str,
+    model: str,
+    elapsed: float,
+    sections: Optional[dict] = None,
+    decision_text: str = "",
+) -> dict:
+    sections_to_save = _prepare_analysis_sections(symbol, sections)
+    decision_summary = _extract_decision_summary(
+        decision_text
+        or sections_to_save.get("final_trade_decision")
+        or sections_to_save.get("analyst")
+        or ""
+    )
+    conn = get_db()
+    try:
+        row = conn.execute(
+            "SELECT name FROM positions WHERE symbol=? UNION SELECT name FROM watchlist WHERE symbol=?",
+            (symbol, symbol),
+        ).fetchone()
+        sym_name = dict(row)["name"] if row else symbol
+        conn.execute(
+            """INSERT INTO analysis_results
+               (symbol, name, ts, mode, provider, model, elapsed, decision_summary, sections)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                symbol,
+                sym_name,
+                datetime.now().isoformat(),
+                mode,
+                provider,
+                model,
+                elapsed,
+                decision_summary,
+                json.dumps(sections_to_save, ensure_ascii=False),
+            ),
+        )
+        analysis_ts = conn.execute(
+            "SELECT ts FROM analysis_results WHERE rowid = last_insert_rowid()"
+        ).fetchone()[0]
+
+        wrote_watchlist_levels = False
+        extracted = _extract_trade_levels_from_text(decision_text)
+        if extracted:
+            watch_row = conn.execute(
+                "SELECT id, target_entry, target_stop, target_profit FROM watchlist WHERE symbol=?",
+                (symbol,),
+            ).fetchone()
+            if watch_row:
+                wd = dict(watch_row)
+                updates = []
+                params = []
+                if extracted.get("entry"):
+                    updates.append("target_entry=?")
+                    params.append(extracted["entry"])
+                if extracted.get("add"):
+                    updates.append("target_add=?")
+                    params.append(extracted["add"])
+                if extracted.get("stop"):
+                    updates.append("target_stop=?")
+                    params.append(extracted["stop"])
+                if extracted.get("profit"):
+                    updates.append("target_profit=?")
+                    params.append(extracted["profit"])
+                if updates:
+                    params.append(wd["id"])
+                    conn.execute(f"UPDATE watchlist SET {', '.join(updates)} WHERE id=?", params)
+                    wrote_watchlist_levels = True
+
+        conn.commit()
+        vault = _get_vault()
+        if vault:
+            _obsidian_write_analysis(
+                vault,
+                {
+                    "symbol": symbol,
+                    "name": sym_name,
+                    "ts": analysis_ts,
+                    "mode": mode,
+                    "provider": provider,
+                    "model": model,
+                    "elapsed": elapsed,
+                    "decision_summary": decision_summary,
+                    "sections": sections_to_save,
+                },
+            )
+            sync_kinds = ["analysis"]
+            if wrote_watchlist_levels:
+                _obsidian_write_watchlist_snapshot(vault, conn, symbol)
+                sync_kinds.append("watchlist")
+            _obsidian_post_write_sync(vault, kinds=tuple(sync_kinds))
+        return {
+            "symbol": symbol,
+            "name": sym_name,
+            "analysis_ts": analysis_ts,
+            "decision_summary": decision_summary,
+            "sections": sections_to_save,
+            "wrote_watchlist_levels": wrote_watchlist_levels,
+        }
+    finally:
+        conn.close()
+
 def _run_tradingagents(symbol: str, mode: str = "full") -> dict:
     try:
         from tradingagents.default_config import DEFAULT_CONFIG
@@ -4958,14 +8110,27 @@ def _run_tradingagents(symbol: str, mode: str = "full") -> dict:
 
         graph = TradingAgentsGraph(selected_analysts=analysts, debug=False, config=config)
         trade_date = str(date.today() - timedelta(days=1))
+        ta_t0 = time.time()
         final_state, decision = graph.propagate(symbol, trade_date)
+        sections = _prepare_analysis_sections(symbol, _extract_tradingagents_sections(final_state))
+        stored = _store_analysis_result(
+            symbol=symbol,
+            mode=f"tradingagents_{mode}",
+            provider="anthropic",
+            model=config.get("deep_think_llm") if mode != "quick" else config.get("deep_think_llm"),
+            elapsed=round(time.time() - ta_t0, 1),
+            sections=sections,
+            decision_text=str(decision or sections.get("final_trade_decision") or ""),
+        )
         return {
             "symbol": symbol,
             "mode": mode,
             "trade_date": trade_date,
             "decision": decision,
             "analysts": analysts,
-            "sections": _extract_tradingagents_sections(final_state),
+            "sections": stored["sections"],
+            "analysis_ts": stored["analysis_ts"],
+            "decision_summary": stored["decision_summary"],
         }
     except Exception as exc:
         return {"error": str(exc), "symbol": symbol, "mode": mode}
@@ -4979,7 +8144,18 @@ def api_tradingagents(symbol: str, mode: str = "full"):
 # ─────────────── CLI 深度分析 (多代理人模擬，走訂閱免費) ───────────────
 
 def _fetch_stock_context(symbol: str) -> str:
-    """用 yfinance 抓取即時股票數據，組成分析上下文文字。"""
+    """Build the richest available analysis context for CLI deep-analysis agents."""
+    try:
+        rich = _build_context(symbol)
+        if isinstance(rich, dict) and rich.get("context"):
+            return rich["context"]
+    except Exception:
+        pass
+    return _fetch_stock_context_fallback(symbol)
+
+
+def _fetch_stock_context_fallback(symbol: str) -> str:
+    """Fallback context builder using direct yfinance pulls."""
     try:
         tk = yf.Ticker(symbol)
         info = tk.info or {}
@@ -5076,6 +8252,20 @@ _CLI_DEEP_STEPS = [
 5. 短期技術面結論（看多/看空/中性）""",
     },
     {
+        "key": "smc_report",
+        "label": "SMC 結構分析師",
+        "prompt": """你是專業的 Smart Money Concept (SMC) 結構分析師。根據以下股票數據與上下文，產出**繁體中文** SMC 分析報告（markdown）：
+
+{context}
+
+請涵蓋：
+1. 結構偏向（BOS / CHoCH / Premium-Discount / session）
+2. 關鍵 POI（Order Block / FVG / Liquidity / OTE）
+3. 目前最重要的 SMC 訊號（model / direction / entry / stop / tp / DOL）
+4. 最近回測或結構驗證證據如何支持或削弱這筆交易
+5. SMC 結論（看多 / 看空 / 等待結構確認）""",
+    },
+    {
         "key": "fundamentals_report",
         "label": "基本面分析師",
         "prompt": """你是專業的基本面分析師。根據以下股票數據，產出**繁體中文**基本面分析報告（markdown）：
@@ -5126,6 +8316,9 @@ _CLI_DEEP_STEPS = [
 [技術分析報告]
 {market_report}
 
+[SMC 結構分析]
+{smc_report}
+
 [基本面分析報告]
 {fundamentals_report}
 
@@ -5137,13 +8330,13 @@ _CLI_DEEP_STEPS = [
 
 請以**繁體中文** markdown 格式回應。禁止出現「綜上所述」「核心結論是」「修訂後」「基於以上分析」等贅詞，直接呈現內容。所有條列或序列內容強制用編號（1. 2. 3.）呈現：
 ## 多頭論點
-（整合分析師報告中的正面因素，給出 3 個最強看多理由）
+（整合技術、SMC、基本面、新聞、情緒中的正面因素，給出 3 個最強看多理由）
 
 ## 空頭論點
-（整合報告中的風險與負面因素，給出 3 個最強看空理由）
+（整合技術、SMC、基本面、新聞、情緒中的風險與負面因素，給出 3 個最強看空理由）
 
 ## 辯論結論
-（判定哪方論點更有力，給出多空比例如 60:40）""",
+（判定哪方論點更有力，並說明 SMC 結構是否支持該結論，給出多空比例如 60:40）""",
     },
     {
         "key": "risk_debate_state",
@@ -5155,6 +8348,9 @@ _CLI_DEEP_STEPS = [
 
 [多空辯論]
 {investment_debate_state}
+
+[SMC 結構分析]
+{smc_report}
 
 請以**繁體中文** markdown 格式回應。禁止出現「綜上所述」「核心結論是」「修訂後」「基於以上分析」等贅詞，直接呈現內容。所有條列或序列內容強制用編號（1. 2. 3.）呈現：
 ## 主要風險因素
@@ -5180,6 +8376,9 @@ _CLI_DEEP_STEPS = [
 [技術分析]
 {market_report}
 
+[SMC 結構分析]
+{smc_report}
+
 [基本面分析]
 {fundamentals_report}
 
@@ -5203,12 +8402,20 @@ _CLI_DEEP_STEPS = [
 （短線 / 波段 / 長期）
 
 ## 信心度
-（1~10 分，並說明理由）
+（1~10 分，並說明理由；若 SMC 與基本面/技術背離要明講）
 
 ## 一句話摘要
 （用一句話概括你的建議）""",
     },
 ]
+
+
+def _cli_step_keys(mode: str = "full") -> list[str]:
+    return (
+        ["market_report", "smc_report", "fundamentals_report", "investment_debate_state", "final_trade_decision"]
+        if mode == "quick"
+        else [s["key"] for s in _CLI_DEEP_STEPS]
+    )
 
 
 @app.get("/api/tradingagents-cli/{symbol}")
@@ -5224,10 +8431,7 @@ def api_tradingagents_cli_stream(symbol: str, mode: str = "full"):
         t0 = _time.time()
 
         # 決定要跑哪些步驟
-        if mode == "quick":
-            step_keys = ["market_report", "fundamentals_report", "investment_debate_state", "final_trade_decision"]
-        else:
-            step_keys = [s["key"] for s in _CLI_DEEP_STEPS]
+        step_keys = _cli_step_keys(mode)
 
         steps = [s for s in _CLI_DEEP_STEPS if s["key"] in step_keys]
 
@@ -5301,112 +8505,17 @@ def api_tradingagents_cli_stream(symbol: str, mode: str = "full"):
 
         # ── 儲存分析結果到資料庫 ──
         sections_to_save = {k: v for k, v in results.items() if k != "context"}
-        decision_summary = ""
-        ftd = results.get("final_trade_decision", "")
-        # 嘗試擷取一句話摘要
-        for line in ftd.split("\n"):
-            stripped = line.strip()
-            if stripped and not stripped.startswith("#") and not stripped.startswith("*"):
-                decision_summary = stripped[:200]
-                break
-
         try:
-            # 查名稱
-            conn = get_db()
-            row = conn.execute(
-                "SELECT name FROM positions WHERE symbol=? UNION SELECT name FROM watchlist WHERE symbol=?",
-                (symbol, symbol)
-            ).fetchone()
-            sym_name = dict(row)["name"] if row else symbol
-            conn.execute(
-                """INSERT INTO analysis_results
-                   (symbol, name, ts, mode, provider, model, elapsed, decision_summary, sections)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (symbol, sym_name, datetime.now().isoformat(),
-                 mode, provider, model,
-                 round(_time.time() - t0, 1),
-                 decision_summary,
-                 json.dumps(sections_to_save, ensure_ascii=False))
+            stored = _store_analysis_result(
+                symbol=symbol,
+                mode=mode,
+                provider=provider,
+                model=model,
+                elapsed=round(_time.time() - t0, 1),
+                sections=sections_to_save,
+                decision_text=results.get("final_trade_decision", ""),
             )
-            analysis_ts = conn.execute(
-                "SELECT ts FROM analysis_results WHERE rowid = last_insert_rowid()"
-            ).fetchone()[0]
-
-            # ── 從最終決策中解析進出場價位，回寫到 watchlist ──
-            import re as _re
-            def _extract_prices(text):
-                """從決策文本中抓數字價位。先去掉 markdown 粗體標記再解析。"""
-                prices = {}
-                clean = text.replace('**', '')  # 去掉 markdown 粗體
-
-                # 進場 / 買入 — 嘗試抓「進場...數字～數字」的範圍格式
-                m = _re.search(r'進場.*?(\d+(?:\.\d+)?)\s*[~～\-至到]+\s*(\d+(?:\.\d+)?)', clean)
-                if m:
-                    prices['entry'] = float(m.group(1))
-                    prices['add'] = float(m.group(2))
-                else:
-                    # 退而求其次：抓「進場」或「買入」或「回測」後面第一個數字
-                    m = _re.search(r'(?:進場|買入|回測)\D{0,30}?(\d+(?:\.\d+)?)', clean)
-                    if m:
-                        prices['entry'] = float(m.group(1))
-
-                # 停損 — 「停損」後面最近的數字
-                m = _re.search(r'停損\D{0,20}?(\d+(?:\.\d+)?)', clean)
-                if m:
-                    prices['stop'] = float(m.group(1))
-
-                # 停利 — 「停利」後面最近的數字
-                m = _re.search(r'停利\D{0,20}?(\d+(?:\.\d+)?)', clean)
-                if m:
-                    prices['profit'] = float(m.group(1))
-
-                return prices
-
-            extracted = _extract_prices(ftd)
-            wrote_watchlist_levels = False
-            if extracted:
-                watch_row = conn.execute("SELECT id, target_entry, target_stop, target_profit FROM watchlist WHERE symbol=?", (symbol,)).fetchone()
-                if watch_row:
-                    wd = dict(watch_row)
-                    updates = []
-                    params = []
-                    if extracted.get('entry'):
-                        updates.append("target_entry=?")
-                        params.append(extracted['entry'])
-                    if extracted.get('add'):
-                        updates.append("target_add=?")
-                        params.append(extracted['add'])
-                    if extracted.get('stop'):
-                        updates.append("target_stop=?")
-                        params.append(extracted['stop'])
-                    if extracted.get('profit'):
-                        updates.append("target_profit=?")
-                        params.append(extracted['profit'])
-                    if updates:
-                        params.append(wd["id"])
-                        conn.execute(f"UPDATE watchlist SET {', '.join(updates)} WHERE id=?", params)
-                        wrote_watchlist_levels = True
-
-            conn.commit()
-            vault = _get_vault()
-            if vault:
-                _obsidian_write_analysis(vault, {
-                    "symbol": symbol,
-                    "name": sym_name,
-                    "ts": analysis_ts,
-                    "mode": mode,
-                    "provider": provider,
-                    "model": model,
-                    "elapsed": round(_time.time() - t0, 1),
-                    "decision_summary": decision_summary,
-                    "sections": sections_to_save,
-                })
-                sync_kinds = ["analysis"]
-                if wrote_watchlist_levels:
-                    _obsidian_write_watchlist_snapshot(vault, conn, symbol)
-                    sync_kinds.append("watchlist")
-                _obsidian_post_write_sync(vault, kinds=tuple(sync_kinds))
-            conn.close()
+            sections_to_save = stored["sections"]
         except Exception:
             pass  # 儲存失敗不影響串流
 
@@ -5500,117 +8609,51 @@ def api_llm_analyze_stream(symbol: str, mode: str = "both"):
         settings = load_settings()
         keys = settings["api_keys"]
         roles = settings["roles"]
+        prior_outputs = {}
 
-        # ── Step 1: 分析師 ──
-        if mode in ("analyst", "both"):
-            analyst = roles["analyst"]
+        for role in workflow_role_sequence(mode):
+            cfg = roles.get(role, {})
+            provider = cfg.get("provider", "")
+            model = cfg.get("model", "")
+            role_mode = cfg.get("mode", "api")
             yield emit("step_start", {
-                "role": "analyst",
-                "provider": analyst["provider"],
-                "model": analyst["model"],
-                "mode": analyst.get("mode", "api"),
+                "role": role,
+                "provider": provider,
+                "model": model,
+                "mode": role_mode,
                 "elapsed": round(_time.time() - t0, 1),
             })
 
-            analyst_prompt = f"""你是專業金融分析師。我提供你以下這檔標的的完整資料：歷史財報與基本面估值、17D 全景技術矩陣（含歷史偏向變化）、即時技術指標、持倉與大盤環境。請你**交叉判讀**這些資料後，給出操作建議與投資建議。請用**繁體中文**。
-
-{ctx["context"]}
-
-**請這樣分析**：
-- 把財報（營收/EPS/毛利趨勢與成長性）、估值（本益比/PEG/賣方目標價）、17D 技術（共振區、各維度偏向、歷史偏向變化）三者**交叉比對**，而不是各看各的。
-- 重點在三者的**關係**：基本面與技術面是同向強化，還是彼此背離？若背離（例如財報轉弱但技術轉強、或基本面紮實但技術破位），請明確指出並說明你怎麼權衡。
-- 操作點位要有依據：進場參考技術共振區與估值是否合理；停損依結構失效（跌破支撐/共振區）；停利對照賣方目標價與壓力共振區。
-- 資料缺口（17D 標示未接外部 feed 的維度、或財報缺漏）請降權，不要過度解讀。
-
-直接給出結論，禁止「綜上所述」「核心結論是」等贅詞。請涵蓋（markdown，條列用編號）：
-
-1. **交叉判讀** — 財報 × 估值 × 17D 技術三者的關係與你的綜合研判（這是核心）
-2. **操作建議** — 買/賣/持有，以及有依據的進場、停損、停利價位
-3. **投資建議** — 對不同時間框架（短線 / 中線 / 長線）的部位與策略建議
-4. **風險與失效條件** — 什麼情況代表這個判斷失效、需要重新評估
-"""
+            prompt = build_workflow_prompt(role, ctx["context"], prior_outputs)
             try:
-                analyst_text = call_llm(
-                    analyst["provider"], analyst["model"],
-                    analyst_prompt,
-                    keys.get(analyst["provider"], ""),
-                    mode=analyst.get("mode", "api"),
+                output = call_llm(
+                    provider,
+                    model,
+                    prompt,
+                    keys.get(provider, ""),
+                    mode=role_mode,
                 )
+                prior_outputs[role] = output
                 yield emit("step_done", {
-                    "role": "analyst",
-                    "provider": analyst["provider"],
-                    "model": analyst["model"],
-                    "mode": analyst.get("mode", "api"),
-                    "output": analyst_text,
+                    "role": role,
+                    "provider": provider,
+                    "model": model,
+                    "mode": role_mode,
+                    "output": output,
                     "elapsed": round(_time.time() - t0, 1),
                 })
             except Exception as e:
                 yield emit("step_error", {
-                    "role": "analyst",
-                    "provider": analyst["provider"],
-                    "model": analyst["model"],
+                    "role": role,
+                    "provider": provider,
+                    "model": model,
+                    "mode": role_mode,
                     "error": str(e),
                     "elapsed": round(_time.time() - t0, 1),
                 })
-                yield emit("done", {"elapsed": round(_time.time() - t0, 1)})
-                return
-
-            # ── Step 2: 審查員 ──
-            if mode == "both":
-                reviewer = roles["reviewer"]
-                yield emit("step_start", {
-                    "role": "reviewer",
-                    "provider": reviewer["provider"],
-                    "model": reviewer["model"],
-                    "mode": reviewer.get("mode", "api"),
-                    "elapsed": round(_time.time() - t0, 1),
-                })
-
-                reviewer_prompt = f"""你是嚴格的投資審查員，負責**找出分析師報告的盲點與弱點**。
-
-[原始數據]
-{ctx["context"]}
-
-[分析師報告]
-{analyst_text}
-
-請以**繁體中文** markdown 格式給出**犀利但建設性**的審查意見。禁止出現「綜上所述」「核心結論是」「修訂後」「基於以上分析」等贅詞，直接呈現內容。所有條列或序列內容強制用編號（1. 2. 3.）呈現：
-
-## 一、分析師說對的地方
-（簡述 1~2 點）
-
-## 二、我有疑慮的地方
-（指出邏輯漏洞、忽略的風險、過度樂觀/悲觀）
-
-## 三、我認為錯誤或缺失的部分
-（具體指出）
-
-## 四、修正後的建議
-（給出你認為更穩健的操作版本）
-"""
-                try:
-                    reviewer_text = call_llm(
-                        reviewer["provider"], reviewer["model"],
-                        reviewer_prompt,
-                        keys.get(reviewer["provider"], ""),
-                        mode=reviewer.get("mode", "api"),
-                    )
-                    yield emit("step_done", {
-                        "role": "reviewer",
-                        "provider": reviewer["provider"],
-                        "model": reviewer["model"],
-                        "mode": reviewer.get("mode", "api"),
-                        "output": reviewer_text,
-                        "elapsed": round(_time.time() - t0, 1),
-                    })
-                except Exception as e:
-                    yield emit("step_error", {
-                        "role": "reviewer",
-                        "provider": reviewer["provider"],
-                        "model": reviewer["model"],
-                        "error": str(e),
-                        "elapsed": round(_time.time() - t0, 1),
-                    })
+                if role in ("analyst", "reviewer"):
+                    yield emit("done", {"elapsed": round(_time.time() - t0, 1)})
+                    return
 
         yield emit("done", {"elapsed": round(_time.time() - t0, 1)})
 
@@ -5667,6 +8710,7 @@ def _run_deep_analysis(symbol: str, mode: str = "analyst") -> dict:
         return {"symbol": symbol, "ok": False, "error": str(e), "elapsed": round(_time.time() - t0, 1)}
 
     steps = result.get("steps", [])
+    smc_step = next((s for s in steps if s.get("role") == "smc_structure_analyst"), None)
     analyst_step = next((s for s in steps if s.get("role") == "analyst"), None)
     reviewer_step = next((s for s in steps if s.get("role") == "reviewer"), None)
     if not analyst_step or analyst_step.get("error"):
@@ -5691,7 +8735,7 @@ def _run_deep_analysis(symbol: str, mode: str = "analyst") -> dict:
             profit = levels.get("profit")
             stop = levels.get("stop")
             reason = levels.get("reason") or ""
-            
+
             # 清理分析報告，避免顯示 json 原始字串
             analyst_text_cleaned = analyst_text[:start_idx].strip() + "\n" + analyst_text[end_idx:].strip()
             analyst_step["output"] = analyst_text_cleaned.strip()
@@ -5699,8 +8743,11 @@ def _run_deep_analysis(symbol: str, mode: str = "analyst") -> dict:
             print(f"  [WARN] failed to parse target levels from deep analysis: {e}")
 
     sections = {"analyst": analyst_step.get("output", "")}
+    if smc_step and smc_step.get("output"):
+        sections["smc_structure_analyst"] = smc_step["output"]
     if reviewer_step and reviewer_step.get("output"):
         sections["reviewer"] = reviewer_step["output"]
+    sections["smc"] = _build_smc_snapshot_payload(symbol)
     # 一句話摘要
     decision_summary = ""
     for line in (analyst_step.get("output", "") or "").split("\n"):
@@ -5717,7 +8764,6 @@ def _run_deep_analysis(symbol: str, mode: str = "analyst") -> dict:
         conn = get_db()
         cache = conn.execute("SELECT price FROM price_cache WHERE symbol=?", (symbol,)).fetchone()
         current_price = cache["price"] if cache else None
-        
         row = conn.execute(
             "SELECT name FROM positions WHERE symbol=? UNION SELECT name FROM watchlist WHERE symbol=?",
             (symbol, symbol),
@@ -5777,7 +8823,6 @@ def api_batch_deep_analyze(mode: str = "analyst", max_workers: int = 3,
             return
         yield "data: " + json.dumps({"status": "progress", "percent": 3,
                                      "message": f"開始平行分析 {total} 檔（併發 {max_workers}）..."}) + "\n\n"
-        
         q = queue.Queue()
 
         def worker(sym):
@@ -6271,6 +9316,30 @@ def _obsidian_write_analysis(vault: Path, analysis: dict) -> None:
         except Exception:
             sections = {}
     sections_json = json.dumps(sections or {}, ensure_ascii=False, indent=2)
+    smc = sections.get("smc") if isinstance(sections, dict) else None
+    smc_section = ""
+    if isinstance(smc, dict) and smc.get("available"):
+        counts = smc.get("counts") or {}
+        signal = smc.get("signal") or {}
+        backtest = smc.get("backtest") or {}
+        lines = [
+            "## SMC 快照",
+            "",
+            f"- 偏向：{smc.get('bias')} / score {smc.get('confluence_score')} / threshold {smc.get('entry_threshold')}",
+            f"- PD 區：{smc.get('premium_discount')} / 時段：{smc.get('session')}",
+            f"- 結構計數：BOS {counts.get('BOS', 0)} / CHoCH {counts.get('CHoCH', 0)} / OB {counts.get('OB', 0)} / FVG {counts.get('FVG', 0)} / Liquidity {counts.get('Liquidity', 0)}",
+        ]
+        if signal:
+            lines.append(
+                f"- 訊號：{signal.get('model')} / {signal.get('direction')} / "
+                f"Entry {signal.get('entry')} / SL {signal.get('stop')} / TP {signal.get('tp1')} / RR {signal.get('rr')} / {signal.get('status')}"
+            )
+        if backtest:
+            lines.append(
+                f"- 回測：{backtest.get('period')} / Trades {backtest.get('total_trades')} / "
+                f"WinRate {backtest.get('win_rate')} / PF {backtest.get('profit_factor')} / MDD {backtest.get('max_drawdown')}"
+            )
+        smc_section = "\n".join(lines) + "\n\n"
     content = f"""---
 type: analysis-result
 symbol: {_fmt(analysis.get('symbol'))}
@@ -6290,7 +9359,7 @@ updated: {date.today().isoformat()}
 
 {analysis.get('decision_summary') or '—'}
 
-## Sections JSON
+{smc_section}## Sections JSON
 
 ```json
 {sections_json}
@@ -6476,6 +9545,404 @@ def _obsidian_delete_analysis(vault: Path, analysis: dict) -> None:
         note.unlink()
 
 
+def _obsidian_smc_journal_root(vault: Path) -> Path:
+    return vault / "SMCJournal"
+
+
+def _obsidian_smc_journal_index_path(vault: Path) -> Path:
+    return _obsidian_smc_journal_root(vault) / "交易日誌總覽.md"
+
+
+def _obsidian_smc_journal_note_path(vault: Path, entry: dict) -> Path:
+    symbol = _safe_obsidian_name(entry.get("symbol", "UNKNOWN"))
+    key = _safe_obsidian_name(entry.get("journal_key", "journal"))
+    return _obsidian_smc_journal_root(vault) / symbol / f"{key}.md"
+
+
+def _obsidian_write_system_inventory(vault: Path, report: dict, markdown: str) -> None:
+    """Write the SMC sub-system integration audit to ``SMC/系統盤點.md``."""
+    out_dir = vault / "SMC"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "系統盤點.md").write_text(markdown, encoding="utf-8")
+    # also drop the raw JSON next to it for diffing
+    (out_dir / "系統盤點.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2, default=str),
+        encoding="utf-8",
+    )
+
+
+def _obsidian_write_acceptance_run(vault: Path, run: dict) -> None:
+    """Write one paper-acceptance verdict to ``SMC/Acceptance/<run_key>.md``."""
+    out_dir = vault / "SMC" / "Acceptance"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    run_key = run.get("run_key") or run.get("id") or "unknown"
+    conclusion = run.get("conclusion") or "—"
+    color = {"passed": "🟢", "conditionally_passed": "🟡",
+              "failed_repeat_paper": "🔴", "strategy_invalidated": "⚫"}.get(conclusion, "⚪")
+    metrics_json = json.dumps(run.get("metrics") or {}, ensure_ascii=False, indent=2)
+    md = run.get("markdown_report") or ""
+    content = f"""---
+type: paper-acceptance
+run_key: {_fmt(run_key)}
+symbol: {_fmt(run.get('symbol'))}
+stage: {_fmt(run.get('stage'))}
+conclusion: {_fmt(conclusion)}
+gate_count: {_fmt(run.get('gate_count'))}
+blocking_issue_count: {_fmt(run.get('blocking_issue_count'))}
+created_at: {_fmt(run.get('created_at'))}
+tags: [paper-acceptance, smc, verdict]
+---
+
+# 驗收紀錄 {color} {conclusion}
+
+- run_key: `{run_key}`
+- symbol: **{run.get('symbol') or '—'}**
+- gates: {run.get('gate_count') or 0}
+- blocking issues: {run.get('blocking_issue_count') or 0}
+- created_at: {run.get('created_at') or '—'}
+
+## 指標
+
+```json
+{metrics_json}
+```
+
+## 驗收報告 (markdown)
+
+{md if md else '（無）'}
+"""
+    safe_key = _safe_obsidian_name(str(run_key))
+    (out_dir / f"{safe_key}.md").write_text(content, encoding="utf-8")
+
+
+def _obsidian_write_learning_report(vault: Path, report: dict) -> None:
+    """Write the latest learning report to ``SMC/Learning/<timestamp>.md``."""
+    out_dir = vault / "SMC" / "Learning"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts = report.get("generated_at", "now").replace(":", "-").replace("+", "_")
+    promo = report.get("promotion_decision") or {}
+    indicator = report.get("learning_indicator", "?")
+    indicator_icon = {"active":"🟢","stagnant":"🟡","degrading":"🔴","insufficient_data":"⚪"}.get(indicator, "⚪")
+    l1 = report.get("layer_1_statistics") or {}
+    expectancy = (l1.get("expectancy") or {}).get("expected_R") if isinstance(l1, dict) else None
+    sharpe = (l1.get("sharpe") or {}).get("sharpe") if isinstance(l1, dict) else None
+    dsr = (l1.get("deflated_sharpe") or {}).get("deflated") if isinstance(l1, dict) else None
+    content = f"""---
+type: smc-learning-report
+generated_at: {_fmt(report.get('generated_at'))}
+symbol: {_fmt(report.get('symbol'))}
+sample_size: {_fmt(report.get('sample_size'))}
+learning_indicator: {_fmt(indicator)}
+can_promote: {_fmt(promo.get('can_promote'))}
+tags: [smc, learning, audit]
+---
+
+# 學習能力報告 {indicator_icon} {indicator}
+
+- 樣本: **{report.get('sample_size')}** 筆
+- 符號: {report.get('symbol') or 'ALL'}
+- 可升級: {"✅" if promo.get('can_promote') else "❌"}
+
+## Layer 1 統計
+
+- E[R]: `{expectancy}`
+- Sharpe: `{sharpe}`
+- Deflated SR: `{dsr}`
+- 月度 stability: `{(l1.get('monthly_stability') or {}).get('status', '—')}`
+
+## Promotion 驗證閘
+
+| 閘 | 通過 |
+|---|:-:|
+| walk_forward | {"✅" if promo.get('criteria',{}).get('walk_forward') else "❌"} |
+| PBO < 0.5 | {"✅" if promo.get('criteria',{}).get('pbo_ok') else "❌"} |
+| edge_decay_ok | {"✅" if promo.get('criteria',{}).get('edge_decay_ok') else "❌"} |
+| deflated_sharpe_ok | {"✅" if promo.get('criteria',{}).get('deflated_sharpe_ok') else "❌"} |
+| closed_loop_adopt | {"✅" if promo.get('criteria',{}).get('closed_loop_adopt') else "❌"} |
+| quality_ok | {"✅" if promo.get('criteria',{}).get('quality_ok') else "❌"} |
+
+## 阻擋原因
+
+{chr(10).join('- ' + r for r in (promo.get('reasons') or [])) or '（無）'}
+
+## 原始報告 (JSON)
+
+```json
+{json.dumps(report, ensure_ascii=False, indent=2, default=str)[:6000]}
+```
+"""
+    (out_dir / f"{ts}.md").write_text(content, encoding="utf-8")
+
+
+def _obsidian_write_crypto_desk_snapshot(vault: Path, snapshot: dict) -> None:
+    """Latest crypto-desk state (balances + open orders + recent fills)."""
+    out_dir = vault / "SMC" / "Crypto"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bals = snapshot.get("balances") or []
+    orders = snapshot.get("open_orders") or []
+    fills = snapshot.get("recent_fills") or []
+    bal_lines = "\n".join(
+        f"| {b.get('asset','?')} | {b.get('available','—')} | {b.get('locked','—')} |"
+        for b in bals if isinstance(b, dict)
+    ) or "| — | — | — |"
+    ord_lines = "\n".join(
+        f"| `{(o.get('id','')[:18])}` | {o.get('symbol','—')} | {o.get('side','—')} | {o.get('quantity','—')} | {o.get('price','—')} | {o.get('status','—')} |"
+        for o in orders[:20] if isinstance(o, dict)
+    ) or "| — | — | — | — | — | — |"
+    fill_lines = "\n".join(
+        f"| `{(f.get('id','')[:18])}` | {f.get('symbol','—')} | {f.get('side','—')} | {f.get('quantity','—')} | {f.get('price','—')} |"
+        for f in fills[:20] if isinstance(f, dict)
+    ) or "| — | — | — | — | — |"
+    content = f"""---
+type: crypto-desk-snapshot
+generated_at: {_fmt(snapshot.get('generated_at'))}
+tags: [crypto, desk, smc]
+---
+
+# 加密交易桌快照
+
+- generated_at: {snapshot.get('generated_at')}
+
+## 餘額
+
+| 資產 | 可用 | 鎖定 |
+|---|---|---|
+{bal_lines}
+
+## 未成交委託
+
+| order_id | 商品 | 方向 | 數量 | 價格 | 狀態 |
+|---|---|---|---|---|---|
+{ord_lines}
+
+## 近期成交
+
+| fill_id | 商品 | 方向 | 數量 | 價格 |
+|---|---|---|---|---|
+{fill_lines}
+"""
+    (out_dir / "持倉快照.md").write_text(content, encoding="utf-8")
+
+
+def _obsidian_write_training_cycle(vault: Path, training: dict) -> None:
+    """Persist one training cycle result for diffing weights over time."""
+    out_dir = vault / "SMC" / "Training"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts = training.get("started_at", "now").replace(":", "-").replace("+", "_")
+    t = training.get("training") or {}
+    bts = training.get("backtests") or []
+    audit = training.get("audit") or {}
+    bt_lines = "\n".join(
+        f"| {b.get('symbol','—')} | {b.get('bars_seen',0)} | {b.get('trades_settled',0)} | "
+        f"{b.get('expected_R','—'):>+.2f} | {b.get('win_rate','—')} |"
+        if isinstance(b.get('expected_R'), (int, float)) else
+        f"| {b.get('symbol','—')} | {b.get('bars_seen',0)} | {b.get('trades_settled',0)} | "
+        f"{b.get('expected_R','—')} | {b.get('win_rate','—')} |"
+        for b in bts
+    ) or "| — | 0 | 0 | — | — |"
+    content = f"""---
+type: smc-training-cycle
+started_at: {_fmt(training.get('started_at'))}
+elapsed_seconds: {_fmt(training.get('elapsed_seconds'))}
+symbols: {_fmt(training.get('symbols'))}
+adopted: {_fmt(t.get('adopted'))}
+yaml_updated: {_fmt(t.get('strategy_yaml_updated'))}
+sample_size: {_fmt(t.get('sample_size'))}
+tags: [smc, training, calibration]
+---
+
+# 訓練週期
+
+- started_at: {training.get('started_at')}
+- elapsed: `{training.get('elapsed_seconds')}s`
+- symbols: {training.get('symbols')}
+
+## 回測摘要
+
+| 符號 | bars | trades | E[R] | win |
+|---|---:|---:|---:|---:|
+{bt_lines}
+
+## 校準結果
+
+- sample_size: `{t.get('sample_size')}`
+- adopted: {"✅" if t.get('adopted') else "❌"}
+- yaml_updated: {"✅" if t.get('strategy_yaml_updated') else "❌"}
+- verdict: `{(t.get('verdict') or {}).get('reason')}`
+- weights_changed: {t.get('weights_changed') or '（無）'}
+
+## 學習稽核
+
+- indicator: `{audit.get('learning_indicator')}`
+- ledger_size: `{audit.get('ledger_size')}`
+- Δ E[R]: `{audit.get('delta_expected_R')}`
+"""
+    (out_dir / f"{ts}.md").write_text(content, encoding="utf-8")
+
+
+def _obsidian_write_unified_session(vault: Path, session_result: dict) -> None:
+    """Persist one UnifiedTradingSession.run() snapshot."""
+    out_dir = vault / "SMC" / "Sessions"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts = session_result.get("started_at", "now").replace(":", "-").replace("+", "_")
+    acc = session_result.get("acceptance") or {}
+    decisions = session_result.get("decisions") or []
+    dec_lines = []
+    for d in decisions:
+        sym = d.get("symbol", "—")
+        act = d.get("action", "—")
+        entry = d.get("entry") or {}
+        live = d.get("live_order") or {}
+        live_id = ((live.get("payload") or {}).get("id")) if isinstance(live, dict) else None
+        dec_lines.append(
+            f"| {sym} | {act} | {entry.get('model','—')} | "
+            f"{entry.get('direction','—')} | "
+            f"{(entry.get('confluence') or {}).get('score','—')} | "
+            f"{entry.get('rr','—')} | {live_id or '—'} |"
+        )
+    content = f"""---
+type: smc-unified-session
+started_at: {_fmt(session_result.get('started_at'))}
+elapsed_seconds: {_fmt(session_result.get('elapsed_seconds'))}
+conclusion: {_fmt(acc.get('conclusion'))}
+run_id: {_fmt(acc.get('run_id'))}
+tags: [smc, session, unified]
+---
+
+# 統一 4-phase session
+
+- run_id: `{acc.get('run_id')}`
+- started_at: {session_result.get('started_at')}
+- conclusion: **{acc.get('conclusion_label') or acc.get('conclusion')}**
+- passed: {acc.get('passed')} · failed: {acc.get('failed')}
+
+## 決策
+
+| 符號 | action | model | dir | score | rr | live_id |
+|---|---|---|:-:|---:|---:|---|
+{chr(10).join(dec_lines) if dec_lines else '| — | — | — | — | — | — | — |'}
+
+## blocking_issues
+
+{chr(10).join('- **'+(b.get('title_zh') or b.get('title') or '?')+'**: '+(b.get('reason') or '') for b in (acc.get('blocking_issues') or [])[:10]) or '（無）'}
+"""
+    (out_dir / f"{ts}.md").write_text(content, encoding="utf-8")
+
+
+def _obsidian_write_smc_journal(vault: Path, entry: dict) -> None:
+    note = _obsidian_smc_journal_note_path(vault, entry)
+    note.parent.mkdir(parents=True, exist_ok=True)
+    screenshots = entry.get("screenshots") or []
+    tags = entry.get("tags") or []
+    feature_vector = json.dumps(entry.get("feature_vector") or {}, ensure_ascii=False, indent=2)
+    dol_target = json.dumps(entry.get("dol_target") or {}, ensure_ascii=False, indent=2)
+    screenshot_lines = "\n".join(f"- {item}" for item in screenshots) or "（無）"
+    tag_line = ", ".join(str(item) for item in tags) or "—"
+    content = f"""---
+type: smc-journal
+journal_key: {_fmt(entry.get('journal_key'))}
+symbol: {_fmt(entry.get('symbol'))}
+name: {_fmt(entry.get('name'))}
+market: {_fmt(entry.get('market'))}
+environment: {_fmt(entry.get('environment'))}
+status: {_fmt(entry.get('status'))}
+direction: {_fmt(entry.get('direction'))}
+timeframe: {_fmt(entry.get('timeframe'))}
+model: {_fmt(entry.get('model'))}
+entry_time: {_fmt(entry.get('entry_time'))}
+exit_time: {_fmt(entry.get('exit_time'))}
+entry_price: {_fmt(entry.get('entry_price'))}
+exit_price: {_fmt(entry.get('exit_price'))}
+stop_price: {_fmt(entry.get('stop_price'))}
+tp1_price: {_fmt(entry.get('tp1_price'))}
+qty: {_fmt(entry.get('qty'))}
+pnl: {_fmt(entry.get('pnl'))}
+r_multiple: {_fmt(entry.get('r_multiple'))}
+confluence_score: {_fmt(entry.get('confluence_score'))}
+emotion: {_fmt(entry.get('emotion'))}
+created_at: {_fmt(entry.get('created_at'))}
+updated_at: {_fmt(entry.get('updated_at'))}
+tags: {_fmt(tag_line)}
+---
+
+# {_fmt(entry.get('symbol'))} SMC Journal
+
+## Trade Rationale
+
+{entry.get('rationale') or '—'}
+
+## Notes
+
+{entry.get('notes') or '—'}
+
+## Screenshots
+
+{screenshot_lines}
+
+## Feature Vector JSON
+
+```json
+{feature_vector}
+```
+
+## DOL JSON
+
+```json
+{dol_target}
+```
+"""
+    note.write_text(content, encoding="utf-8")
+
+    root = _obsidian_smc_journal_root(vault)
+    root.mkdir(parents=True, exist_ok=True)
+    entries = []
+    for path in sorted(root.rglob("*.md"), reverse=True):
+        if path == _obsidian_smc_journal_index_path(vault):
+            continue
+        parsed = _obsidian_parse_smc_journal(path)
+        if not parsed:
+            continue
+        rel = path.relative_to(vault).as_posix()
+        entries.append(
+            f"- [[{rel}|{parsed.get('symbol')} {parsed.get('entry_time') or parsed.get('created_at') or parsed.get('journal_key')}]]"
+            f" · {parsed.get('environment')} · {parsed.get('status')} · {parsed.get('direction')} · R {parsed.get('r_multiple', '—')}"
+        )
+    _obsidian_smc_journal_index_path(vault).write_text(
+        f"---\n"
+        f"type: smc-journal-index\n"
+        f"updated: {date.today().isoformat()}\n"
+        f"---\n\n"
+        f"# SMC 交易日誌總覽\n\n"
+        f"{chr(10).join(entries) or '（無日誌）'}\n",
+        encoding="utf-8",
+    )
+
+
+def _obsidian_delete_smc_journal(vault: Path, entry: dict) -> None:
+    note = _obsidian_smc_journal_note_path(vault, entry)
+    if note.exists():
+        note.unlink()
+
+
+def _obsidian_write_smc_journal_snapshot(vault: Path, conn) -> None:
+    rows = [_journal_row_to_dict(r) for r in conn.execute(
+        "SELECT * FROM smc_trade_journal ORDER BY COALESCE(entry_time, created_at) DESC, id DESC"
+    ).fetchall()]
+    for row in rows:
+        _obsidian_write_smc_journal(vault, row)
+    if not rows:
+        root = _obsidian_smc_journal_root(vault)
+        root.mkdir(parents=True, exist_ok=True)
+        _obsidian_smc_journal_index_path(vault).write_text(
+            f"---\n"
+            f"type: smc-journal-index\n"
+            f"updated: {date.today().isoformat()}\n"
+            f"---\n\n"
+            f"# SMC 交易日誌總覽\n\n（無日誌）\n",
+            encoding="utf-8",
+        )
+
+
 def _obsidian_domain_dir(vault: Path, domain: str, ts_value: str) -> Path:
     safe_domain = _safe_obsidian_name(domain)
     safe_ts = _safe_obsidian_name(ts_value.replace(":", "-").replace(" ", "_"))
@@ -6605,6 +10072,60 @@ def _obsidian_parse_analysis(note_path: Path) -> Optional[dict]:
             "elapsed": _safe_float(meta.get("elapsed")),
             "decision_summary": _extract_md_section(body, "決策摘要") or meta.get("decision_summary", ""),
             "sections": json.dumps(sections, ensure_ascii=False),
+        }
+    except Exception:
+        return None
+
+
+def _obsidian_parse_smc_journal(note_path: Path) -> Optional[dict]:
+    try:
+        text = note_path.read_text(encoding="utf-8")
+        meta, body = _parse_obsidian_frontmatter(text)
+        if meta.get("type") != "smc-journal":
+            return None
+        journal_key = meta.get("journal_key")
+        symbol = meta.get("symbol")
+        if not journal_key or not symbol:
+            return None
+        screenshots_section = _extract_md_section(body, "Screenshots")
+        screenshots = []
+        for line in (screenshots_section or "").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("- "):
+                screenshots.append(stripped[2:].strip())
+        feature_vector = _extract_json_codeblock(_extract_md_section(body, "Feature Vector JSON")) or {}
+        dol_target = _extract_json_codeblock(_extract_md_section(body, "DOL JSON")) or {}
+        tags_raw = meta.get("tags", "")
+        tags = [item.strip() for item in str(tags_raw).split(",") if item.strip() and item.strip() != "—"]
+        return {
+            "journal_key": journal_key,
+            "symbol": symbol,
+            "name": meta.get("name", ""),
+            "market": meta.get("market", ""),
+            "environment": meta.get("environment", "paper"),
+            "status": meta.get("status", "planned"),
+            "direction": meta.get("direction", ""),
+            "timeframe": meta.get("timeframe", ""),
+            "model": meta.get("model", ""),
+            "entry_time": meta.get("entry_time", ""),
+            "exit_time": meta.get("exit_time", ""),
+            "entry_price": _safe_float(meta.get("entry_price")),
+            "exit_price": _safe_float(meta.get("exit_price")),
+            "stop_price": _safe_float(meta.get("stop_price")),
+            "tp1_price": _safe_float(meta.get("tp1_price")),
+            "qty": _safe_float(meta.get("qty")),
+            "pnl": _safe_float(meta.get("pnl")),
+            "r_multiple": _safe_float(meta.get("r_multiple")),
+            "confluence_score": _safe_float(meta.get("confluence_score")),
+            "emotion": meta.get("emotion", ""),
+            "rationale": _extract_md_section(body, "Trade Rationale") or "",
+            "notes": _extract_md_section(body, "Notes") or "",
+            "screenshots": screenshots,
+            "tags": tags,
+            "feature_vector": feature_vector,
+            "dol_target": dol_target,
+            "created_at": meta.get("created_at", ""),
+            "updated_at": meta.get("updated_at", ""),
         }
     except Exception:
         return None
@@ -6816,6 +10337,89 @@ def _obsidian_sync_analysis(vault: Path) -> dict:
     return {"synced": synced, "errors": errors}
 
 
+def _obsidian_sync_smc_journal(vault: Path) -> dict:
+    root = _obsidian_smc_journal_root(vault)
+    if not root.is_dir():
+        return {"synced": 0, "errors": 0}
+    synced = 0
+    errors = 0
+    seen_keys = set()
+    conn = get_db()
+    for note_path in root.rglob("*.md"):
+        if note_path == _obsidian_smc_journal_index_path(vault):
+            continue
+        parsed = _obsidian_parse_smc_journal(note_path)
+        if not parsed:
+            continue
+        key = parsed["journal_key"]
+        seen_keys.add(key)
+        try:
+            payload = _normalize_smc_journal_payload(parsed)
+            existing = conn.execute(
+                "SELECT id FROM smc_trade_journal WHERE journal_key=?",
+                (key,),
+            ).fetchone()
+            row_payload = (
+                payload["symbol"],
+                payload["name"],
+                payload.get("market"),
+                payload["environment"],
+                payload["status"],
+                payload["direction"],
+                payload.get("timeframe"),
+                payload.get("model"),
+                payload.get("entry_time"),
+                payload.get("exit_time"),
+                payload.get("entry_price"),
+                payload.get("exit_price"),
+                payload.get("stop_price"),
+                payload.get("tp1_price"),
+                payload.get("qty"),
+                payload.get("pnl"),
+                payload.get("r_multiple"),
+                payload.get("confluence_score"),
+                payload.get("emotion"),
+                payload.get("rationale"),
+                payload.get("notes"),
+                _json_dumps_compact(payload.get("screenshots"), []),
+                _json_dumps_compact(payload.get("tags"), []),
+                _json_dumps_compact(payload.get("feature_vector"), {}),
+                _json_dumps_compact(payload.get("dol_target"), {}),
+                payload.get("created_at") or datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                payload.get("updated_at") or datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            )
+            if existing:
+                conn.execute(
+                    """UPDATE smc_trade_journal
+                       SET symbol=?, name=?, market=?, environment=?, status=?, direction=?, timeframe=?, model=?,
+                           entry_time=?, exit_time=?, entry_price=?, exit_price=?, stop_price=?, tp1_price=?, qty=?,
+                           pnl=?, r_multiple=?, confluence_score=?, emotion=?, rationale=?, notes=?, screenshots=?,
+                           tags=?, feature_vector=?, dol_target=?, created_at=?, updated_at=?
+                       WHERE journal_key=?""",
+                    row_payload + (key,),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO smc_trade_journal
+                       (symbol, name, market, environment, status, direction, timeframe, model,
+                        entry_time, exit_time, entry_price, exit_price, stop_price, tp1_price, qty,
+                        pnl, r_multiple, confluence_score, emotion, rationale, notes, screenshots,
+                        tags, feature_vector, dol_target, created_at, updated_at, journal_key)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    row_payload + (key,),
+                )
+            synced += 1
+        except Exception:
+            errors += 1
+    existing_rows = conn.execute("SELECT id, journal_key FROM smc_trade_journal").fetchall()
+    for row in existing_rows:
+        if (row["journal_key"] or "") not in seen_keys:
+            conn.execute("DELETE FROM smc_trade_journal WHERE id=?", (row["id"],))
+    conn.commit()
+    conn.close()
+    return {"synced": synced, "errors": errors}
+
+
 def _obsidian_sync_domain_research(vault: Path) -> dict:
     research_dir = vault / "Research"
     if not research_dir.is_dir():
@@ -6893,6 +10497,7 @@ def _obsidian_post_write_sync(vault: Optional[Path], kinds: tuple[str, ...] = ("
         "watchlist": _obsidian_sync_watchlist,
         "alerts": _obsidian_sync_alerts,
         "analysis": _obsidian_sync_analysis,
+        "smc_journal": _obsidian_sync_smc_journal,
         "domain_research": _obsidian_sync_domain_research,
     }
     result = {"ok": True}
@@ -6914,6 +10519,7 @@ def api_obsidian_sync():
     wl_result = _obsidian_sync_watchlist(vault)
     alert_result = _obsidian_sync_alerts(vault)
     analysis_result = _obsidian_sync_analysis(vault)
+    journal_result = _obsidian_sync_smc_journal(vault)
     domain_result = _obsidian_sync_domain_research(vault)
     return {
         "ok": True,
@@ -6921,6 +10527,7 @@ def api_obsidian_sync():
         "watchlist": wl_result,
         "alerts": alert_result,
         "analysis": analysis_result,
+        "smc_journal": journal_result,
         "domain_research": domain_result,
     }
 
@@ -6938,6 +10545,7 @@ def api_obsidian_export():
         "SELECT * FROM alerts ORDER BY ts DESC"
     ).fetchall()]
     analyses = [dict(r) for r in conn.execute("SELECT * FROM analysis_results ORDER BY ts DESC").fetchall()]
+    journals = [_journal_row_to_dict(r) for r in conn.execute("SELECT * FROM smc_trade_journal ORDER BY COALESCE(entry_time, created_at) DESC, id DESC").fetchall()]
     research_rows = [dict(r) for r in conn.execute("SELECT * FROM domain_research ORDER BY ts DESC").fetchall()]
     conn.close()
 
@@ -6954,6 +10562,9 @@ def api_obsidian_export():
 
     for analysis in analyses:
         _obsidian_write_analysis(vault, analysis)
+
+    for journal in journals:
+        _obsidian_write_smc_journal(vault, journal)
 
     exported_research = 0
     for row in research_rows:
@@ -6975,7 +10586,7 @@ def api_obsidian_export():
 
     sync_result = _obsidian_post_write_sync(
         vault,
-        kinds=("positions", "watchlist", "alerts", "analysis", "domain_research"),
+        kinds=("positions", "watchlist", "alerts", "analysis", "smc_journal", "domain_research"),
     )
 
     return {
@@ -6985,6 +10596,7 @@ def api_obsidian_export():
             "watchlist": len(watchlist),
             "alerts": len(alerts),
             "analysis": len(analyses),
+            "smc_journal": len(journals),
             "domain_research": exported_research,
         },
         "sync": sync_result,
