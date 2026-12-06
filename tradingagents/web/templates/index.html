@@ -11285,9 +11285,8 @@ async function cdeskCancelOrder(orderId) {
 }
 
 async function cdeskRefreshState() {
-  const symbol = $('cdesk-symbol') ? $('cdesk-symbol').value : null;
   try {
-    const r = await fetch(`/api/smc-crypto/state${symbol ? '?symbol='+symbol : ''}`);
+    const r = await fetch('/api/smc-crypto/state');
     const data = await r.json();
     
     // 1. Balances (帳戶持倉)
@@ -11306,11 +11305,12 @@ async function cdeskRefreshState() {
     // 2. Open Orders (未成交委託)
     const oo = data.open_orders || [];
     if (oo.length) {
-      let oh = '<table class="w-full text-xs"><thead><tr class="text-slate-500 border-b border-slate-700"><th class="text-left py-2">委託 ID</th><th class="text-left py-2">方向</th><th class="text-right py-2">數量</th><th class="text-right py-2">價格</th><th class="text-center py-2">狀態</th><th class="text-right py-2">操作</th></tr></thead><tbody>';
+      let oh = '<table class="w-full text-xs"><thead><tr class="text-slate-500 border-b border-slate-700"><th class="text-left py-2">幣種</th><th class="text-left py-2">委託 ID</th><th class="text-left py-2">方向</th><th class="text-right py-2">數量</th><th class="text-right py-2">價格</th><th class="text-center py-2">狀態</th><th class="text-right py-2">操作</th></tr></thead><tbody>';
       for (const o of oo) {
         const sideColor = o.side === 'buy' ? 'text-emerald-400' : 'text-rose-400';
         const sideLabel = o.side === 'buy' ? '買入 (BUY)' : '賣出 (SELL)';
         oh += `<tr class="hover:bg-slate-800/40 border-b border-slate-800/60">
+          <td class="py-2 text-slate-100 font-semibold">${o.symbol}</td>
           <td class="py-2 text-slate-400 font-mono"><code>${o.id.substring(0,14)}...</code></td>
           <td class="py-2 font-semibold ${sideColor}">${sideLabel}</td>
           <td class="py-2 text-right font-mono text-slate-200">${o.quantity}</td>
@@ -11328,7 +11328,7 @@ async function cdeskRefreshState() {
     // 3. Historical Orders (歷史委託)
     const ho = data.historical_orders || [];
     if (ho.length) {
-      let hh = '<table class="w-full text-xs"><thead><tr class="text-slate-500 border-b border-slate-700"><th class="text-left py-2">時間</th><th class="text-left py-2">委託 ID</th><th class="text-left py-2">方向</th><th class="text-right py-2">委託數量</th><th class="text-right py-2">價格</th><th class="text-right py-2">已成交</th><th class="text-center py-2">狀態</th></tr></thead><tbody>';
+      let hh = '<table class="w-full text-xs"><thead><tr class="text-slate-500 border-b border-slate-700"><th class="text-left py-2">時間</th><th class="text-left py-2">幣種</th><th class="text-left py-2">委託 ID</th><th class="text-left py-2">方向</th><th class="text-right py-2">委託數量</th><th class="text-right py-2">價格</th><th class="text-right py-2">已成交</th><th class="text-center py-2">狀態</th></tr></thead><tbody>';
       for (const o of ho) {
         const sideColor = o.side === 'buy' ? 'text-emerald-400' : 'text-rose-400';
         const sideLabel = o.side === 'buy' ? '買入 (BUY)' : '賣出 (SELL)';
@@ -11338,6 +11338,7 @@ async function cdeskRefreshState() {
         const timeStr = o.created_at ? o.created_at.substring(11, 19) : '—';
         hh += `<tr class="hover:bg-slate-800/40 border-b border-slate-800/60">
           <td class="py-2 text-slate-400 font-mono">${timeStr}</td>
+          <td class="py-2 text-slate-100 font-semibold">${o.symbol}</td>
           <td class="py-2 text-slate-400 font-mono"><code>${o.id.substring(0,14)}...</code></td>
           <td class="py-2 font-semibold ${sideColor}">${sideLabel}</td>
           <td class="py-2 text-right font-mono text-slate-200">${o.quantity}</td>
@@ -11355,7 +11356,7 @@ async function cdeskRefreshState() {
     // 4. Recent Fills (成交歷史)
     const fl = data.recent_fills || [];
     if (fl.length) {
-      let fh = '<table class="w-full text-xs"><thead><tr class="text-slate-500 border-b border-slate-700"><th class="text-left py-2">成交時間</th><th class="text-left py-2">委託 ID</th><th class="text-left py-2">方向</th><th class="text-right py-2">成交數量</th><th class="text-right py-2">成交價格</th><th class="text-right py-2">成交金額 (USDT)</th><th class="text-right py-2">手續費</th></tr></thead><tbody>';
+      let fh = '<table class="w-full text-xs"><thead><tr class="text-slate-500 border-b border-slate-700"><th class="text-left py-2">成交時間</th><th class="text-left py-2">幣種</th><th class="text-left py-2">委託 ID</th><th class="text-left py-2">方向</th><th class="text-right py-2">成交數量</th><th class="text-right py-2">成交價格</th><th class="text-right py-2">成交金額 (USDT)</th><th class="text-right py-2">手續費</th></tr></thead><tbody>';
       for (const f of fl) {
         const sideColor = f.side === 'buy' ? 'text-emerald-400' : 'text-rose-400';
         const sideLabel = f.side === 'buy' ? '買入 (BUY)' : '賣出 (SELL)';
@@ -11365,6 +11366,7 @@ async function cdeskRefreshState() {
         const amt = (qty * px).toFixed(4);
         fh += `<tr class="hover:bg-slate-800/40 border-b border-slate-800/60">
           <td class="py-2 text-slate-400 font-mono">${timeStr}</td>
+          <td class="py-2 text-slate-100 font-semibold">${f.symbol}</td>
           <td class="py-2 text-slate-400 font-mono"><code>${f.order_id ? f.order_id.substring(0,14) : '—'}...</code></td>
           <td class="py-2 font-semibold ${sideColor}">${sideLabel}</td>
           <td class="py-2 text-right font-mono text-slate-200">${f.quantity || ''}</td>

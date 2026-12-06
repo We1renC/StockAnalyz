@@ -57,7 +57,9 @@ class MarketPriceEngine:
         self.price_cache: Dict[str, str] = {
             "BTC-USDT": "68000.00",
             "ETH-USDT": "3500.00",
-            "SOL-USDT": "150.00"
+            "SOL-USDT": "150.00",
+            "BNB-USDT": "600.00",
+            "XRP-USDT": "0.60"
         }
         self.last_fetched = 0
         
